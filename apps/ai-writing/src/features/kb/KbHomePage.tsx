@@ -14,6 +14,7 @@ import {
 import { Select } from "@xiezuomanju/ui";
 import { useMemo, useRef, useState } from "react";
 import { api } from "../../api/client";
+import { validateKbSource, saveKbSource } from "./kbUpload";
 
 const DOC_TYPE_OPTIONS = [
   { value: "novel", label: "网文小说" },
@@ -44,6 +45,9 @@ export function KbHomePage() {
   const [tagFilter, setTagFilter] = useState<string | null>(null);
   const [newFolderName, setNewFolderName] = useState("");
   const [file, setFile] = useState<File | null>(null);
+  const [content, setContent] = useState("");
+  const sourceError = validateKbSource(file, content);
+  const [analysisUnconfirmed, setAnalysisUnconfirmed] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -53,34 +57,48 @@ export function KbHomePage() {
     enabled: q.length >= 0,
   });
 
+  const reindexMut = useMutation({
+    mutationFn: () => api.reindexUploadedDocuments(),
+    onSuccess: () => {
+      toast.ok("资料搜索更新已排队，可在任务记录查看进度");
+      qc.invalidateQueries({ queryKey: ["jobs"] });
+    },
+    onError: (error: Error) => toast.fail(error.message),
+  });
+
   const uploadMut = useMutation({
     mutationFn: async () => {
       const finalTitle = title.trim() || file?.name.replace(/\.[^.]+$/, "") || "未命名文档";
-      let doc;
+      if (sourceError) throw new Error(sourceError);
+      return saveKbSource(async () => {
       if (file) {
-        doc = await api.uploadKbDoc(file, {
+        return api.uploadKbDoc(file, {
           title: finalTitle,
           docType,
           tags: [docKind === "benchmark" ? "对标书" : "我的草稿"],
         });
       } else {
-        doc = await api.createKbDoc({
+        return api.createKbDoc({
+          content,
           title: finalTitle,
           docType,
           tags: [docKind === "benchmark" ? "对标书" : "我的草稿"],
         });
       }
-      const analyze = await api.analyzeKbDoc(doc.id);
-      return { doc, analyze };
+      }, (id) => api.analyzeKbDoc(id));
     },
     onSuccess: ({ doc, analyze }) => {
-      setStatusMsg(`已上传「${doc.title}」，分析任务 ${analyze.jobId.slice(0, 8)}…`);
+      setAnalysisUnconfirmed(!analyze);
+      setStatusMsg(analyze
+        ? `已保存「${doc.title}」，分析任务 ${analyze.jobId.slice(0, 8)}…`
+        : `原文「${doc.title}」已保存，未收到分析任务确认。请到任务记录核对，无需重新上传。`);
       setUploadOpen(false);
       setTitle("");
       setFile(null);
+      setContent("");
       setError(null);
       qc.invalidateQueries({ queryKey: ["kb-docs"] });
-      toast.ok(`已上传「${doc.title}」并开始分析`);
+      if (analyze) toast.ok(`已保存「${doc.title}」并开始分析`);
     },
     onError: (e: Error) => {
       setError(e.message);
@@ -131,6 +149,7 @@ export function KbHomePage() {
   });
   const totalWords = docs.reduce((sum, doc) => sum + (doc.wordCount ?? 0), 0);
   const statusLabel: Record<string, string> = {
+    parsing: "待解析入库",
     ready: "已就绪",
     indexed: "已入库",
     analyzing: "分析中",
@@ -153,14 +172,10 @@ export function KbHomePage() {
           <>
             <HelpTip label="把新上传和修改过的资料重新整理进搜索库。资料多时需要等一会儿。">
               <Button
-                onClick={() => {
-                  void api.reindexKnowledge().then(
-                    () => toast.ok("知识搜索更新已开始，稍后就能搜到最新内容"),
-                    (e: Error) => toast.fail(e.message),
-                  );
-                }}
+                disabled={reindexMut.isPending}
+                onClick={() => reindexMut.mutate()}
               >
-                更新知识搜索
+                {reindexMut.isPending ? "提交中…" : "更新知识搜索"}
               </Button>
             </HelpTip>
             <Button onClick={() => nav({ to: "/kb/tropes" })}>桥段库</Button>
@@ -337,7 +352,7 @@ export function KbHomePage() {
         >
           {statusMsg && (
             <div className="row" style={{ marginBottom: 8 }}>
-              <Badge tone="ok">{statusMsg}</Badge>
+              <Badge tone={analysisUnconfirmed ? "warn" : "ok"}>{statusMsg}</Badge>
             </div>
           )}
           <div className="kb-doc-grid kb-doc-grid--scroll scroll-region">
@@ -498,12 +513,13 @@ export function KbHomePage() {
       </div>
 
       {uploadOpen && (
-        <div className="dialog-overlay" onClick={() => setUploadOpen(false)}>
-          <div className="dialog" onClick={(e) => e.stopPropagation()}>
+        <div className="dialog-overlay" onClick={() => { if (!uploadMut.isPending) setUploadOpen(false); }}>
+          <div className="dialog" role="dialog" aria-modal="true" aria-label="上传文档" onClick={(e) => e.stopPropagation()}>
             <div className="dialog__head">上传文档</div>
             <div className="dialog__body stack">
+              <fieldset disabled={uploadMut.isPending} className="stack" style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
               <p className="muted" style={{ margin: 0, fontSize: "var(--fs-sm)" }}>
-                支持 TXT / MD / 剧本文本。上传后自动：解析清洗 → 分类打标 → 切片入库 → 分析流水线。
+                支持 TXT / MD / DOCX / PDF，或粘贴原文。单篇最多 50MB；保存后进入解析与分析队列。
               </p>
               {error && <Badge tone="fail">{error}</Badge>}
               <label className="stack">
@@ -543,7 +559,8 @@ export function KbHomePage() {
               <input
                 ref={fileRef}
                 type="file"
-                accept=".txt,.md,.docx,.doc,text/plain,text/markdown"
+                accept=".txt,.md,.text,.csv,.log,.docx,.pdf,text/plain,text/markdown,application/pdf"
+                disabled={!!content.trim()}
                 style={{ display: "none" }}
                 onChange={(e) => {
                   const f = e.target.files?.[0] ?? null;
@@ -555,6 +572,7 @@ export function KbHomePage() {
               />
               <button
                 type="button"
+                disabled={!!content.trim()}
                 onClick={() => fileRef.current?.click()}
                 style={{
                   border: "1px dashed var(--line-strong)",
@@ -567,14 +585,23 @@ export function KbHomePage() {
                   width: "100%",
                 }}
               >
-                {file ? `已选：${file.name}` : "拖拽文件到此处，或点击选择"}
+                {file ? `已选：${file.name}` : "点击选择文件"}
               </button>
+              {file && <Button onClick={() => { setFile(null); if (fileRef.current) fileRef.current.value = ""; }}>移除所选文件</Button>}
+              <label className="stack">
+                <span className="muted">或粘贴原文</span>
+                <textarea className="input" rows={8} wrap="off" spellCheck={false} aria-label="粘贴原文" disabled={!!file} value={content}
+                  onChange={(event) => setContent(event.target.value)} placeholder="在这里粘贴完整原文" />
+              </label>
+              <span className="faint">原文大小：{((file?.size ?? new TextEncoder().encode(content).length) / 1024 / 1024).toFixed(2)} MB / 50 MB</span>
+              {sourceError && (file || content) && <Badge tone="warn">{sourceError}</Badge>}
+              </fieldset>
             </div>
             <div className="dialog__foot">
-              <Button onClick={() => setUploadOpen(false)}>取消</Button>
+              <Button disabled={uploadMut.isPending} onClick={() => setUploadOpen(false)}>取消</Button>
               <Button
                 variant="primary"
-                disabled={uploadMut.isPending || (!file && !title.trim())}
+                disabled={uploadMut.isPending || !!sourceError}
                 onClick={() => {
                   setError(null);
                   uploadMut.mutate();

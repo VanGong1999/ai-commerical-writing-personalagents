@@ -605,6 +605,11 @@ def _validate_references(session: Session, project_id: str, value: Any) -> None:
             raise ValueError(f"reference_not_found:{value}")
         if obj.project_id != project_id:
             raise ValueError(f"project_boundary:{value}")
+        if isinstance(obj, OntoObject) and obj.backing_artifact_id:
+            artifact = session.get(Artifact, obj.backing_artifact_id)
+            if artifact:
+                from ..project_lifecycle import guard_artifact_write
+                guard_artifact_write(session, artifact)
 
 
 def execute_action(session: Session, **kwargs: Any) -> dict[str, Any]:
@@ -630,6 +635,8 @@ def execute_action_in_transaction(
 ) -> dict[str, Any]:
     from ..routers.projects import _set_stage
 
+    from ..project_lifecycle import guard_project_write
+    guard_project_write(session, project_id)
     parameters = dict(parameters or {})
     project = session.get(Project, project_id)
     if not project:

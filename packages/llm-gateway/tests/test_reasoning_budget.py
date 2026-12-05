@@ -24,7 +24,8 @@ def test_explicit_output_and_reasoning_choices_are_preserved():
 def test_reasoning_policy_does_not_leak_to_fallback_model():
     result=payload(model='deepseek-flash')
     assert 'reasoning_effort' not in result
-    assert 'max_tokens' not in result
+    # Every provider now receives an explicit output cap matching its reserved budget.
+    assert result['max_tokens'] == 8192
 
 
 def test_private_reasoning_is_never_returned_as_visible_answer():

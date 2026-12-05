@@ -1,3 +1,4 @@
+import { isJobReplayReset } from "../../api/jobText";
 import { toast } from "@xiezuomanju/ui";
 import { api, type CreateRunOptions } from "../../api/client";
 import type { JobEvent } from "../../api/sse";
@@ -72,6 +73,10 @@ export async function runAgentFeedback(
       if (ev.run?.jobId) jobId = ev.run.jobId ?? jobId;
 
       options.onEvent?.(ev);
+      if (isJobReplayReset(ev)) {
+        sawToken = false;
+        continue;
+      }
 
       if (isPolicyAsk(ev)) {
         const reason =

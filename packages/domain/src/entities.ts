@@ -11,7 +11,7 @@ import {
   ProjectFormatSchema,
   ProjectStatusSchema,
   RunStatusSchema,
-} from "./enums";
+} from "./enums.ts";
 
 export const ProjectSchema = z.object({
   id: z.string().uuid(),
@@ -22,6 +22,7 @@ export const ProjectSchema = z.object({
   market: MarketSchema.default("cn"),
   stage: z.string(),
   status: ProjectStatusSchema.default("active"),
+  deletedAt: z.string().nullable().optional(),
   progress: z.record(z.number()).default({}),
   coverMeta: z
     .object({
@@ -49,6 +50,7 @@ export const ArtifactSchema = z.object({
   type: ArtifactTypeSchema,
   title: z.string(),
   status: ArtifactStatusSchema.default("draft"),
+  deletedAt: z.string().nullable().optional(),
   bodyMarkdown: z.string().default(""),
   bodyJson: z.record(z.unknown()).nullable().optional(),
   schemaVersion: z.string().default("1"),

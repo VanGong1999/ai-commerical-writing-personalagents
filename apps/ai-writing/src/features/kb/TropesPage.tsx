@@ -1,3 +1,4 @@
+import { appendJobText, isJobReplayReset } from "../../api/jobText";
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import {
@@ -139,11 +140,16 @@ export function TropesPage() {
           genres: trope.applicableGenres,
         },
         onEvent: (ev) => {
+          if (isJobReplayReset(ev)) {
+            setStreamText(previous => appendJobText(previous, ev));
+            setStreamError(null);
+            return;
+          }
           const token =
             (typeof ev.token === "string" && ev.token) ||
             (typeof ev.text === "string" && ev.text) ||
             "";
-          if (token) setStreamText((t) => t + token);
+          if (token) setStreamText(t => appendJobText(t, ev));
           else if (ev.type === "status") {
             setStreamText((t) => t || `入队 swap.master · ${ev.status ?? "queued"}\n`);
           }

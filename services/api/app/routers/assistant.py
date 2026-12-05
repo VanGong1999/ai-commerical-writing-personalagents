@@ -694,6 +694,8 @@ def _trigger_agent(
     selected_refs=None,
 ) -> dict[str, Any]:
     from ..knowledge_colleague import resolve_agent, validate_knowledge_input
+    from ..project_lifecycle import guard_project_write
+    guard_project_write(session, project.id if project else None)
     role = resolve_agent(session, agent_id, project.id if project else None, _user())
     validate_knowledge_input(role, run_input)
     agent_id = role["id"]
@@ -1047,6 +1049,8 @@ def artifact_rollback(
     art = session.get(Artifact, artifact_id)
     if not art or art.project_id != project_id:
         raise HTTPException(404, "artifact not found")
+    from ..project_lifecycle import guard_artifact_write
+    guard_artifact_write(session, art)
     expected = body.get("expectedVersion", body.get("expected_version"))
     if isinstance(expected, bool) or not isinstance(expected, int) or expected < 1:
         raise HTTPException(422, "expectedVersion 必须是正整数")

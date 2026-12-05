@@ -31,6 +31,9 @@ from .routers import (
     ontology,
     personal_agent,
     projects,
+    manuscript_imports,
+    backups,
+    approval_settings,
     quality,
     tasks,
     workbench,
@@ -94,6 +97,11 @@ app.add_middleware(
 app.add_middleware(LocalAccessMiddleware, settings=settings)
 
 api = FastAPI(default_response_class=CamelJSONResponse)
+from .acceptance_middleware import AcceptanceVersionMiddleware
+from .routers import acceptance, revalidations
+api.add_middleware(AcceptanceVersionMiddleware)
+api.include_router(acceptance.router)
+api.include_router(revalidations.router)
 
 
 @api.exception_handler(GateEngineError)
@@ -107,6 +115,9 @@ async def gate_engine_unavailable(_request, _error: GateEngineError):
 api.include_router(feedback_loop.router)
 api.include_router(context.router)
 api.include_router(projects.router)
+api.include_router(manuscript_imports.router)
+api.include_router(backups.router)
+api.include_router(approval_settings.router)
 api.include_router(ontology.router)
 api.include_router(export.router)
 api.include_router(jobs.router)
@@ -137,3 +148,12 @@ def health() -> dict[str, Any]:
         "database": "sqlite" if settings.is_sqlite else "postgres",
         "version": "0.2.0",
     }
+
+
+@app.get("/ready")
+@api.get("/diagnostics/readiness")
+def readiness() -> JSONResponse:
+    from .health import readiness_report
+
+    report = readiness_report(engine, settings)
+    return CamelJSONResponse(status_code=200 if report["status"] == "ready" else 503, content=report)

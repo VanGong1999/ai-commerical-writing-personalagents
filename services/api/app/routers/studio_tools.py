@@ -7,7 +7,7 @@ from pydantic import ValidationError
 from sqlalchemy import and_, or_
 from sqlmodel import select
 
-from ..context_refs import artifact_text
+from ..personal_artifact_read import artifact_page
 
 from ..models import Artifact, Project
 from ..schemas import AdoptArtifactIn, PatchArtifactIn
@@ -24,7 +24,7 @@ def definitions(tool):
     base = {"project_id": string, "artifact_id": string}
     guarded = {**base, "expectedVersion": {"type": "integer", "minimum": 1}}
     return [
-        tool("read_artifact", "读取精确正文或结构化 JSON 片段；用 nextOffset 连续读取同一版本，完整读取后再改稿。", {**base, "offset": {"type": "integer", "minimum": 0}, "field": {"type": "string", "enum": ["bodyMarkdown", "bodyJson"]}}, list(base)),
+        tool("read_artifact", "读取正文/台词视图或JSON序列化文本。query按原文短语定位；复制nextReadHint按同版本续读。位置单位为unicode_codepoint，整份响应最多6000 UTF8字节；重复正文可为引用/textSegments，reread=true恢复原文。改版须重新定位。", {**base, "expectedVersion": {"type":"integer","minimum":1}, "query":{"type":"string","minLength":1,"maxLength":256}, "limit":{"type":"integer","minimum":1,"maximum":4000}, "reread":{"type":"boolean"}, "offset": {"type": "integer", "minimum": 0}, "field": {"type": "string", "enum": ["bodyMarkdown", "bodyJson"]}}, list(base)),
         tool("save_artifact", "按版本保存完整正文 bodyMarkdown 或合并顶层结构化字段 bodyJson。", {**guarded, "bodyMarkdown": string, "bodyJson": {"type": "object"}}, list(guarded)),
         tool("list_artifact_versions", "查看稿件历史版本和快照编号。", base, list(base)),
         tool("rollback_artifact", "按当前版本回滚稿件到历史快照。", {**guarded, "version_id": string}, [*guarded, "version_id"]),
@@ -106,8 +106,8 @@ def execute(name, args, session, conv):
     try:
         if not isinstance(pid, str) or (conv.project_id and conv.project_id != pid):
             raise ValueError("需要当前会话所属项目")
-        project = session.get(Project, pid)
-        if not project or project.user_id != conv.user_id:
+        project = session.get(Project, pid, populate_existing=True)
+        if not project or project.user_id != conv.user_id or project.deleted_at is not None:
             raise ValueError("找不到该项目")
         if name == "start_studio_batch":
             body = AutopilotStartIn.model_validate({"mode": "step", **args})
@@ -124,13 +124,13 @@ def execute(name, args, session, conv):
             validate_body_targets(session, project, body.steps)
             detail.update(launch_autopilot(pid, body, session, conv.id))
         elif name == "list_artifacts":
-            query = select(Artifact).where(Artifact.project_id == pid)
+            query = select(Artifact).where(Artifact.project_id == pid, Artifact.deleted_at.is_(None))
             if args.get("type"):
                 query = query.where(Artifact.type == args["type"])
             cursor = args.get("cursor")
             if cursor is not None:
-                anchor = session.get(Artifact, cursor) if isinstance(cursor, str) else None
-                if not anchor or anchor.project_id != pid or (args.get("type") and anchor.type != args["type"]):
+                anchor = session.get(Artifact, cursor, populate_existing=True) if isinstance(cursor, str) else None
+                if not anchor or anchor.deleted_at is not None or anchor.project_id != pid or (args.get("type") and anchor.type != args["type"]):
                     raise ValueError("该项目或类型的分页游标无效")
                 query = query.where(or_(Artifact.created_at < anchor.created_at,
                                         and_(Artifact.created_at == anchor.created_at, Artifact.id < anchor.id)))
@@ -138,42 +138,12 @@ def execute(name, args, session, conv):
             detail["artifacts"] = [metadata(row) for row in rows[:4]]
             detail["nextCursor"] = rows[3].id if len(rows) > 4 else None
         else:
-            art = session.get(Artifact, aid) if isinstance(aid, str) else None
-            if not art or art.project_id != pid:
+            art = session.get(Artifact, aid, populate_existing=True) if isinstance(aid, str) else None
+            if not art or art.project_id != pid or art.deleted_at is not None:
                 raise ValueError("找不到该产物")
             detail.update(artifact_id=aid, versionBefore=art.version)
             if name == "read_artifact":
-                offset = args.get("offset", 0)
-                if type(offset) is not int or offset < 0:
-                    raise ValueError("offset 必须为非负整数")
-                field = args.get("field", "bodyMarkdown")
-                if field not in ("bodyMarkdown", "bodyJson"):
-                    raise ValueError("field 必须为 bodyMarkdown 或 bodyJson")
-                content = artifact_text(art)
-                if field == "bodyJson":
-                    content = json.dumps(art.body_json, ensure_ascii=False)
-                detail.update(artifact=metadata(art), versionAfter=art.version, offset=offset, length=len(content))
-                start = min(offset, len(content))
-                def page(end):
-                    return {**detail, field: content[start:end], "nextOffset": end if end < len(content) else None}
-
-                def fits(candidate):
-                    return len(json.dumps(candidate, ensure_ascii=False, default=str)) <= EXACT_PAGE_BUDGET
-
-                end = min(start + 4000, len(content))
-                candidate = page(end)
-                if not fits(candidate):
-                    low, high = start, end - 1
-                    while low < high:
-                        middle = (low + high + 1) // 2
-                        if fits(page(middle)):
-                            low = middle
-                        else:
-                            high = middle - 1
-                    if low == start:
-                        raise ValueError("产物元数据超出单页预算")
-                    candidate = page(low)
-                detail = candidate
+                detail = artifact_page(art,args,detail,metadata)
             elif name == "list_artifact_versions":
                 detail["versions"] = [{"id": v.id, "version": v.version, "title": v.title}
                                       for v in assistant.artifact_versions(pid, aid, session)[:50]]
@@ -195,4 +165,14 @@ def execute(name, args, session, conv):
             detail.update(artifact=metadata(art), versionAfter=art.version)
     except (HTTPException, ValidationError, ValueError) as exc:
         detail["error"] = exc.detail if isinstance(exc, HTTPException) else str(exc)
+    if name == 'read_artifact':
+        try:
+            text=json.dumps(detail,ensure_ascii=False,separators=(',',':'),default=str)
+            if len(text.encode('utf-8'))>EXACT_PAGE_BUDGET:
+                raise ValueError('artifact_read_metadata_exceeds_budget')
+        except (UnicodeError,ValueError,TypeError,RecursionError) as exc:
+            detail={'tool':name,'error':'artifact_read_encoding_error' if isinstance(exc,UnicodeError) else 'artifact_read_metadata_exceeds_budget',
+                    'next':'参数或元数据无法完整编码或超过预算；请用目录中的精确稿件ID和版本重新读取。'}
+            text=json.dumps(detail,ensure_ascii=False,separators=(',',':'))
+        return text,detail
     return json.dumps(detail, ensure_ascii=False, default=str), detail

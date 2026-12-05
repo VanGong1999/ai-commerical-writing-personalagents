@@ -28,6 +28,7 @@ class ProjectOut(APIModel):
     market: str
     stage: str
     status: str
+    deleted_at: Optional[datetime] = None
     progress: dict[str, Any] = {}
     cover_meta: dict[str, Any] = {}
     budget_tokens: Optional[int] = None
@@ -50,6 +51,7 @@ class CreateProjectIn(APIModel):
 
 
 class PatchProjectIn(APIModel):
+    expected_logline: Optional[str] = None
     title: Optional[str] = None
     status: Optional[str] = None
     stage: Optional[str] = None
@@ -64,6 +66,7 @@ class ArtifactOut(APIModel):
     type: str
     title: str
     status: str
+    deleted_at: Optional[datetime] = None
     body_markdown: str = ""
     body_json: Optional[dict[str, Any]] = None
     schema_version: str = "1"
@@ -82,6 +85,8 @@ class AdoptArtifactIn(APIModel):
 
 
 class PatchArtifactIn(APIModel):
+    generation_run_id: Optional[str] = None
+    generation_lease_version: Optional[int] = Field(default=None, ge=1, strict=True)
     title: Optional[str] = None
     body_markdown: Optional[str] = None
     body_json: Optional[dict[str, Any]] = None

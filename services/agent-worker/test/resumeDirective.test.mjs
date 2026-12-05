@@ -1,3 +1,6 @@
+import {beforeEach as beforeApiAcceptance} from 'node:test';
+import {apiProof,installApiAcceptance} from './helpers/apiAcceptance.mjs';
+beforeApiAcceptance(t=>installApiAcceptance(t));
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -14,7 +17,7 @@ for (const [scenario, compact, hasBaseline, hasHistory = true] of [
 ]) {
   test('recovered worker presents durable operator directions ' + scenario, async t => {
     for (const key of Object.keys(api)) {
-      if (typeof api[key] === 'function') t.mock.method(api, key, async () => []);
+      if (key!=='getAcceptanceEnvironment' && typeof api[key] === 'function') t.mock.method(api, key, async () => []);
     }
     const root = mkdtempSync(join(tmpdir(), 'resume-direction-'));
     const env = {
@@ -22,6 +25,9 @@ for (const [scenario, compact, hasBaseline, hasHistory = true] of [
       AGENT_COMPACT_TRIGGER_TOKENS: compact ? '1' : '1000000',
       AGENT_HANDOFF_AFTER_COMPACTIONS: '1',
       AGENT_LLM_COMPACTION: 'false',
+      // This suite exercises durable directions, with room for the native
+      // latest group; complete-request budget boundaries have separate tests.
+      LLM_CONTEXT_WINDOW_TOKENS: '100000',
     };
     for (const [key, value] of Object.entries(env)) {
       const previous = process.env[key];
@@ -49,7 +55,9 @@ for (const [scenario, compact, hasBaseline, hasHistory = true] of [
       const [name, args] = [
         ['gate_run',{name:'FormatSelected'}], ['gate_run',{name:'ChunkPolicy'}], ['done_check',{}],
       ][requests.length-1];
-      return {choices:[{finish_reason:'tool_calls',message:{tool_calls:[{id:'new-'+requests.length,
+      // Exceed the 2,000-token tail so a later turn can retire a completed
+      // group. A low trigger alone must not repeatedly summarize pinned input.
+      return {choices:[{finish_reason:'tool_calls',message:{content: compact ? '工作观察。'.repeat(1800) : '',tool_calls:[{id:'new-'+requests.length,
         type:'function',function:{name,arguments:JSON.stringify(args)}}]}}]};
     };
     const outcome = await runAgentJob({
@@ -69,7 +77,7 @@ for (const [scenario, compact, hasBaseline, hasHistory = true] of [
       assert.ok(firstRequest.some(m => m.role === 'assistant' && m.content === '原交接已经完成。'));
     } else {
       assert.ok(firstRequest.some(m => m.content?.includes('【续跑提示】')));
-      assert.ok(firstRequest.some(m => m.content?.startsWith('## Handoff')));
+      assert.ok(!firstRequest.some(m => m.content?.startsWith('## Handoff')), '只有原始任务与续跑提示时无需重复接力');
     }
     assert.equal(firstRequest.at(-1).role,'user', 'the historical conclusion must precede the active direction');
     assert.ok(firstRequest.at(-1).content.includes(first));
@@ -90,12 +98,12 @@ for (const [scenario, compact, hasBaseline, hasHistory = true] of [
     if (compact) {
       const journals = api.putMemoryFile.mock.calls.map(call => call.arguments[0])
         .filter(file => file.path.startsWith('/memories/projects/p/journal/handoff-r-'));
-      assert.equal(journals.length, requests.length);
-      for (const [index, file] of journals.entries()) {
+      assert.equal(journals.length, hasHistory ? 2 : 1, '仅在可以退休较早工作轮次时接力，最新完整工具组保持原样');
+      for (const file of journals) {
         const goal = file.content.split('### 目标\n')[1].split('\n### Done Contract')[0];
         assert.ok(goal.includes('交接单 #128'), 'standalone journal needs base task');
         assert.ok(goal.includes(first), 'standalone journal needs admitted multiline direction');
-        assert.equal(goal.includes(second), index > 0, 'standalone journal tracks subsequently admitted direction');
+        assert.ok(goal.includes(second), 'standalone journal tracks subsequently admitted direction');
       }
     }
     assert.equal(api.createArtifact.mock.callCount(),0);

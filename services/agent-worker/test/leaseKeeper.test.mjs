@@ -130,7 +130,7 @@ test("heartbeatIntervalMs ≈ TTL/3 且有下限；resume note 与 snapshot", ()
 
 test("崩溃边界：按工具风险分类副作用，读类可续跑", () => {
   assert.equal(sideEffectOfTool("tool_search"), "none");
-  assert.equal(sideEffectOfTool("unknown_tool_xyz"), "none");
+  assert.equal(sideEffectOfTool("unknown_tool_xyz"), "artifact_write");
   assert.equal(sideEffectOfTool("lesson_note"), "memory_write");
   assert.equal(sideEffectOfTool("memory_merge"), "memory_write");
   assert.equal(sideEffectOfTool("job_enqueue"), "job_enqueue");

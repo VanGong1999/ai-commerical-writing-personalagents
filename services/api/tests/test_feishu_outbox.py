@@ -421,6 +421,9 @@ def approval_fixture(s, *, knowledge=False):
                       actions=[dict(type="confirm_required", tool="list_projects", args={})])
     s.add_all([project, bot, pending])
     s.commit()
+    from app.personal_agent.confirmations.contracts import prepare_confirmation
+    pending.actions = [prepare_confirmation(s,conv,action,bot_id=bot.id) for action in pending.actions]
+    s.add(pending);s.commit()
     return conv, pending
 
 

@@ -95,3 +95,8 @@ test("persisted step carries turn ID in control-plane envelope", async () => {
   await persistRunStep({ appendRunStep: async (_id, step) => { saved = step; } }, "r", { type: "reply", payload: { text: "ok", turn_id: "t" } }, "a");
   assert.equal(saved.turn_id, "t");
 });
+
+test('read_progress keeps its bounded diagnostic and tool link in the durable control-plane trace',()=>{
+ const payload={schema:'read-progress-v1',tool:'artifact_list',toolCallId:'read-1',newUnits:300,noNewStreak:0};
+ assert.deepEqual(runStepForEvent({type:'read_progress',payload},'r','a'),{kind:'read_progress',actor:'agent:a',payload});
+});

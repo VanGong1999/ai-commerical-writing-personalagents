@@ -25,7 +25,7 @@ import {
 import { ChatThread } from "../agent-chat/ChatThread";
 import { useAgentDirectory } from "../agent-chat/useAgentDirectory";
 import { useAgentSession } from "../agent-chat/useAgentSession";
-
+import { approvalResponder } from "../agent-chat/approvalResponse";
 const SUGGESTIONS = [
   "搜索换元法",
   "生成核心梗",
@@ -176,15 +176,7 @@ export function AssistantPanel({ open, onClose }: { open: boolean; onClose: () =
     }
   };
 
-  const respond = async (approve: boolean) => {
-    try {
-      await session.respond(approve);
-      void refreshActivity();
-      toast.info(approve ? "已批准" : "已拒绝");
-    } catch (e) {
-      toast.fail(`操作失败：${e instanceof Error ? e.message : String(e)}`);
-    }
-  };
+  const respond = approvalResponder(session.respond, () => void refreshActivity());
 
   return (
     <>
@@ -267,7 +259,8 @@ export function AssistantPanel({ open, onClose }: { open: boolean; onClose: () =
                 runningJobs={session.runningJobs}
                 pendingConfirm={session.pendingConfirm}
                 busy={session.busy}
-                onRespond={(a) => void respond(a)}
+                    onRefreshApproval={() => void session.refresh()}
+                onRespond={(a,edited,id) => void respond(a,edited,id)}
                 emptyHint={
                   <p>
                     我是总编（Personal Agent）。你可以：查知识库、生成核心梗、按流程创作、

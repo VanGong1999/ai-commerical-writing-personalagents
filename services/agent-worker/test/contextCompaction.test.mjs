@@ -33,3 +33,24 @@ test('repeated handoffs retain prior write and child run identities',async()=>{
  assert.match(JSON.stringify(messages),/must-survive/);assert.match(JSON.stringify(messages),/child-run/);
  }
 });
+
+test('full request budget forces compaction for schema overhead below history trigger',async()=>{
+ const {fitRequestContext}=await import('../src/contextCompaction.js');
+ const latest={role:'user',content:'当前原文 version=42 hash=abc'};
+ const messages=[{role:'system',content:'SYS'},{role:'user',content:'批准指令'},...Array.from({length:15},()=>({role:'assistant',content:'observation '.repeat(100)})),latest];
+ let forced=0;
+ const result=await fitRequestContext({messages,tools:[{type:'function',function:{name:'read',description:'schema'.repeat(80)}}],budget:{windowTokens:6500,outputTokens:1000,marginTokens:100},compact:async()=>{
+  forced++;
+  return maybeCompact({messages,cfg:{triggerTokens:0,keepTailTokens:1},state:{compactions:0,handoffs:0},runId:'r',agentId:'a',projectId:'p'});
+ }});
+ assert.equal(forced,1);assert.ok(result.messages.includes(latest));
+ assert.ok(result.messages.some(m=>m.content==='批准指令'));
+});
+
+test('full request budget rejects mandatory tools or instructions without truncation',async()=>{
+ const {fitRequestContext}=await import('../src/contextCompaction.js');
+ const user={role:'user',content:'不可裁剪的原稿'.repeat(100)};
+ const messages=[{role:'system',content:'SYS'},user];
+ await assert.rejects(()=>fitRequestContext({messages,tools:[],budget:{windowTokens:1500,outputTokens:1000,marginTokens:100},compact:async()=>({messages})}),error=>error.code==='context_budget_exceeded');
+ assert.equal(user.content,'不可裁剪的原稿'.repeat(100));
+});

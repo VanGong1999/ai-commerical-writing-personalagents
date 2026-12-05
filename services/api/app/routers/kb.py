@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 import re
 import sys
@@ -12,7 +13,12 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from sqlmodel import Session, select
 
+from ..kb_access import require_document, managed_source_path
+from ..kb_admission import source_pin
 from ..db import get_session
+from ..project_lifecycle import guard_project_write, guard_artifact_write
+from ..kb_read_pages import kb_text_page, resolve_knowledge_article
+from ..kb_upload_forms import KbUploadRoute, too_large
 from ..models import (
     ActivityLog,
     AgentRun,
@@ -54,7 +60,8 @@ from ..settings import get_settings
 from ..source_paths import read_source_text
 from .projects import _set_stage
 
-router = APIRouter(prefix="/kb", tags=["kb"])
+logger=logging.getLogger(__name__)
+router = APIRouter(prefix="/kb", tags=["kb"],route_class=KbUploadRoute)
 
 # knowledge/ 蒸馏库检索（kb-core）
 _KB_CORE = Path(__file__).resolve().parents[4] / "packages" / "kb-core"
@@ -66,11 +73,13 @@ _JOB_WORKER = Path(__file__).resolve().parents[3] / "job-worker"
 if _JOB_WORKER.exists() and str(_JOB_WORKER) not in sys.path:
     sys.path.insert(0, str(_JOB_WORKER))
 
-from kb_retrieval import delete_document_index, search_documents  # noqa: E402
+from kb_retrieval import delete_document_index, query_matches_fields, search_documents  # noqa: E402
 
 UPLOAD_DIR = Path(__file__).resolve().parents[2] / "data" / "uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50MB
+from ..knowledge_paths import methodology_root
+_KNOWLEDGE_ROOT = methodology_root()
 ALLOWED_DOC_TYPES = {"novel", "short", "script_manju", "script_duanju", "notes", "other"}
 
 
@@ -79,7 +88,7 @@ def _user() -> str:
 
 
 @router.get("/knowledge/search")
-def search_distilled_knowledge(
+async def search_distilled_knowledge(
     q: str = Query(..., min_length=1, description="关键词"),
     category: str | None = Query(default=None),
     limit: int = Query(default=8, ge=1, le=40),
@@ -92,7 +101,7 @@ def search_distilled_knowledge(
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(503, f"知识索引不可用：{exc}") from exc
 
-    index_path = Path(__file__).resolve().parents[4] / "knowledge" / "00-meta" / "search-index.json"
+    index_path = _KNOWLEDGE_ROOT / "00-meta" / "search-index.json"
     if not index_path.exists():
         raise HTTPException(503, f"找不到索引文件：{index_path}")
 
@@ -111,6 +120,7 @@ def search_distilled_knowledge(
     mode_l = (mode or "hybrid").lower()
 
     out: list[dict] = []
+    vector_info = None
     if mode_l in {"keyword", "hybrid"}:
         hits = search_knowledge(
             q,
@@ -136,7 +146,9 @@ def search_distilled_knowledge(
                 sys.path.insert(0, str(worker_root))
             from knowledge_vector import search_knowledge_vectors  # type: ignore
 
-            vhits = search_knowledge_vectors(q, limit=lim, category=cat)
+            vector_result = await search_knowledge_vectors(q, limit=lim, category=cat)
+            vhits = vector_result["hits"]
+            vector_info = vector_result["embedding"]
             seen = {str(x.get("id") or x.get("path")) for x in out}
             for vh in vhits:
                 key = str(vh.get("id") or vh.get("path"))
@@ -160,6 +172,7 @@ def search_distilled_knowledge(
         "count": len(out),
         "mode": mode_l,
         "indexPath": str(index_path),
+        **({"vectorInfo":vector_info} if vector_info else {}),
         "category": cat,
     }
 
@@ -169,6 +182,9 @@ def get_knowledge_doc(
     doc_id: str,
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=24000, ge=1, le=24000),
+    query: str | None = Query(None, min_length=1, max_length=500),
+    expected_hash: str | None = Query(None, min_length=64, max_length=64),
+    max_bytes: int = Query(8192, ge=1024, le=8192),
 ) -> dict:
     """按蒸馏库 id 或 path 读取 knowledge/ 正文（与 /knowledge/search 命中字段对齐）。
 
@@ -179,8 +195,8 @@ def get_knowledge_doc(
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(503, f"知识索引不可用：{exc}") from exc
 
-    index_path = Path(__file__).resolve().parents[4] / "knowledge" / "00-meta" / "search-index.json"
-    knowledge_root = Path(__file__).resolve().parents[4] / "knowledge"
+    index_path = _KNOWLEDGE_ROOT / "00-meta" / "search-index.json"
+    knowledge_root = _KNOWLEDGE_ROOT
     if not index_path.exists():
         raise HTTPException(503, f"找不到索引文件：{index_path}")
 
@@ -188,15 +204,7 @@ def get_knowledge_doc(
     if not key:
         raise HTTPException(400, "doc_id required")
     articles = load_knowledge_index(index_path)
-    hit: dict | None = None
-    for a in articles:
-        aid = str(a.get("id") or "")
-        apath = str(a.get("path") or "").lstrip("/")
-        if key in {aid, apath} or apath.endswith(key) or key.endswith(apath):
-            hit = dict(a)
-            break
-    if not hit:
-        raise HTTPException(404, "knowledge doc not found")
+    hit = resolve_knowledge_article(articles,key)
 
     rel = str(hit.get("path") or "").lstrip("/")
     if not rel or ".." in rel.split("/"):
@@ -208,31 +216,16 @@ def get_knowledge_doc(
         raise HTTPException(400, "path escapes knowledge root") from exc
     if not body_file.is_file():
         raise HTTPException(404, f"knowledge file missing: {rel}")
-    text = body_file.read_text(encoding="utf-8", errors="ignore")
-    # 控制工具回传体积，避免撑爆上下文
-    start = offset if isinstance(offset, int) else 0
-    max_chars = limit if isinstance(limit, int) else 24000
-    end = min(len(text), start + max_chars)
-    truncated = end < len(text)
-    return {
-        "id": hit.get("id"),
-        "path": rel,
-        "title": hit.get("title"),
-        "category": hit.get("category"),
-        "tags": hit.get("tags") or [],
-        "summary": hit.get("summary"),
-        "text": text[start:end],
-        "offset": start,
-        "totalChars": len(text),
-        "nextOffset": end if truncated else None,
-        "truncated": truncated,
-        "source": "knowledge",
-    }
+    with body_file.open('r',encoding='utf-8',errors='ignore',newline='') as stream:
+        text = stream.read()
+    return kb_text_page(text,source='methodology',identity=rel,title=hit.get('title'),offset=offset,limit=limit,
+                        query=query,expected_hash=expected_hash,max_bytes=max_bytes,
+                        metadata={'id':hit.get('id') or rel,'docId':hit.get('id') or rel,'path':rel})
 
 
 @router.post("/knowledge/reindex")
 def reindex_knowledge_vectors(session: Session = Depends(get_session)) -> dict:
-    """入队蒸馏知识向量灌库（Milvus 或内存回退）。"""
+    """入队蒸馏知识索引灌库（Milvus / 共享SQLite回退）。"""
     from ..models import Job
     from ..queue import enqueue_job, publish_job_event
     from ..settings import get_settings
@@ -249,13 +242,15 @@ def reindex_knowledge_vectors(session: Session = Depends(get_session)) -> dict:
     session.refresh(job)
     enqueue_job(job.id, {"type": job.type, "payload": job.payload})
     publish_job_event(job.id, {"type": "status", "status": "queued", "jobId": job.id})
-    return {"ok": True, "jobId": job.id, "hint": "蒸馏 knowledge/ → kb_knowledge 向量集合"}
+    return {"ok": True, "jobId": job.id, "hint": "蒸馏方法库 → 持久检索索引"}
 
 
 @router.post("/reindex")
 def reindex_documents(session: Session = Depends(get_session)) -> dict:
     """入队全量重建上传文档全文检索索引（FTS5 + 文档向量）。"""
     job = Job(type="kb.reindex_all", payload={}, user_id=_user(), status="queued")
+    from ..kb_bulk import snapshot_sources
+    snapshot_sources(session, job)
     session.add(job)
     session.commit()
     session.refresh(job)
@@ -295,7 +290,7 @@ def create_folder(body: CreateFolderIn, session: Session = Depends(get_session))
 
 @router.post("/docs/{doc_id}/move")
 def move_doc(doc_id: str, body: MoveDocIn, session: Session = Depends(get_session)) -> dict:
-    doc = session.get(KnowledgeDoc, doc_id)
+    doc = require_document(session, doc_id)
     if not doc:
         raise HTTPException(404, "doc not found")
     doc.folder_id = body.folder_id
@@ -310,7 +305,7 @@ def get_doc(
     doc_id: str,
     session: Session = Depends(get_session),
 ) -> KnowledgeDoc:
-    doc = session.get(KnowledgeDoc, doc_id)
+    doc = require_document(session, doc_id)
     if not doc:
         raise HTTPException(404, "doc not found")
     return doc
@@ -324,7 +319,7 @@ def _doc_text(doc: KnowledgeDoc) -> str:
             if doc.word_count and doc.word_count > len(text):
                 raise ValueError("历史内联原文疑似被截断，请重新上传完整源文件")
         elif uri and (uri.startswith("file://") or "://" not in uri):
-            text = read_source_text(uri.removeprefix("file://"))
+            text = read_source_text(uri)
         else:
             raise ValueError("原文存储地址缺失或不受支持，请重新上传源文件")
         if not text.strip():
@@ -343,26 +338,23 @@ def get_doc_text(
     offset: int = Query(default=0, ge=0),
     limit: int | None = Query(default=None, ge=1, le=12000),
     session: Session = Depends(get_session),
+    query: str | None = Query(None, min_length=1, max_length=500),
+    expected_hash: str | None = Query(None, min_length=64, max_length=64),
+    max_bytes: int = Query(8192, ge=1024, le=8192),
 ) -> dict:
     """原文读取；传 limit 时按字符分页，旧旁注调用保留全文响应。"""
-    doc = session.get(KnowledgeDoc, doc_id)
+    doc = require_document(session, doc_id)
     if not doc:
         raise HTTPException(404, "doc not found")
-    return doc_text_page(doc, _doc_text(doc), offset, limit)
+    return doc_text_page(doc, _doc_text(doc), offset, limit,query=query,expected_hash=expected_hash,max_bytes=max_bytes)
 
 
-def doc_text_page(doc, text, offset, limit):
+def doc_text_page(doc, text, offset, limit,*,query=None,expected_hash=None,max_bytes=8192):
     doc_id = doc.id
-    if not isinstance(limit, int):
+    if not isinstance(limit, int) and not isinstance(query,str) and not isinstance(expected_hash,str):
         return {"doc_id": doc_id, "title": doc.title, "text": text}
-    start = offset if isinstance(offset, int) else 0
-    end = min(len(text), start + limit)
-    return {
-        "doc_id": doc_id, "title": doc.title, "source": "documents",
-        "text": text[start:end], "offset": start, "totalChars": len(text),
-        "nextOffset": end if end < len(text) else None,
-        "truncated": end < len(text),
-    }
+    return kb_text_page(text,source='documents',identity=doc_id,title=doc.title,offset=offset,limit=limit,
+                        query=query,expected_hash=expected_hash,max_bytes=max_bytes,metadata={'doc_id':doc_id})
 
 
 @router.post("/docs", response_model=KnowledgeDocOut)
@@ -374,56 +366,47 @@ async def create_doc(
     file: UploadFile | None = File(default=None),
     session: Session = Depends(get_session),
 ) -> KnowledgeDoc:
-    doc_id = new_id()
-    storage_uri = ""
-    raw = b""
-    if file is not None:
-        raw = await file.read()
-        if len(raw) > MAX_UPLOAD_BYTES:
-            raise HTTPException(413, "文件过大：单文件上限 50MB")
-        suffix = Path(file.filename or "upload.bin").suffix or ".bin"
-        dest = UPLOAD_DIR / f"{doc_id}{suffix}"
-        dest.write_bytes(raw)
-        storage_uri = str(dest)
-        if not title:
-            title = file.filename or title
-    elif content:
-        if len(content.encode("utf-8")) > MAX_UPLOAD_BYTES:
-            raise HTTPException(413, "文本过长：单篇上限 50MB")
-        storage_uri = f"inline:{content}"
-        raw = content.encode("utf-8")
-
     if doc_type not in ALLOWED_DOC_TYPES:
         raise HTTPException(400, f"不支持的文档类型：{doc_type}")
-
-    tag_list = [
-        t.strip() for t in (tags or "").split(",") if t.strip()
-    ][:12]
-
-    doc = KnowledgeDoc(
-        id=doc_id,
-        title=title,
-        doc_type=doc_type,
-        status="indexed",
-        user_id=_user(),
-        tags=tag_list,
-        word_count=len(raw.decode("utf-8", errors="ignore")) if raw else 0,
-        storage_uri=storage_uri or None,
-        hash=hashlib.sha256(raw).hexdigest() if raw else None,
-    )
-    session.add(doc)
-    job = Job(
-        type="kb.ingest",
-        payload={"docId": doc.id},
-        user_id=_user(),
-        status="queued",
-    )
-    session.add(job)
-    session.commit()
-    session.refresh(doc)
-    session.refresh(job)
-    enqueue_job(job.id, {"type": job.type, "payload": job.payload})
-    publish_job_event(job.id, {"type": "status", "status": "queued", "jobId": job.id})
+    if file is not None and content and content.strip():
+        raise HTTPException(422,'请选择文件或粘贴原文，不要同时提交')
+    if file is None and (not isinstance(content,str) or not content.strip()):
+        raise HTTPException(422,'请上传非空文件或粘贴原文，不能只提交标题')
+    doc_id=new_id();dest=None
+    try:
+        if file is not None:
+            raw=await file.read(MAX_UPLOAD_BYTES+1)
+            if not raw:raise HTTPException(422,'上传文件为空')
+            if len(raw)>MAX_UPLOAD_BYTES:raise too_large(MAX_UPLOAD_BYTES)
+            suffix=Path(file.filename or 'upload.txt').suffix.lower() or '.txt'
+            if suffix not in {'.txt','.md','.text','.csv','.log','.docx','.pdf'}:
+                raise HTTPException(422,'不支持的原文文件类型，请使用 TXT、MD、DOCX 或 PDF')
+            if not title:title=file.filename or '未命名文档'
+        else:
+            raw=content.encode('utf-8')
+            if len(raw)>MAX_UPLOAD_BYTES:raise too_large(MAX_UPLOAD_BYTES)
+            suffix='.txt'
+        # Save the complete source once; metadata never echoes an inline manuscript.
+        dest=UPLOAD_DIR / f'{doc_id}{suffix}'
+        dest.write_bytes(raw)
+        doc=KnowledgeDoc(id=doc_id,title=title,doc_type=doc_type,status='parsing',user_id=_user(),
+            tags=[t.strip() for t in (tags or '').split(',') if t.strip()][:12],
+            word_count=len(raw.decode('utf-8',errors='ignore')),storage_uri=str(dest),hash=hashlib.sha256(raw).hexdigest())
+        job=Job(type='kb.ingest',payload={'docId':doc.id,'sourceAdmission':source_pin(doc)},user_id=_user(),status='queued')
+        session.add_all([doc,job]);session.commit()
+    except BaseException:
+        try:session.rollback()
+        finally:
+            if dest is not None:dest.unlink(missing_ok=True)
+        raise
+    session.refresh(doc);session.refresh(job)
+    # The durable source and job survive a queue-hint outage. Workers can recover
+    # queued database jobs; reporting upload failure here would invite duplicates.
+    try:
+        enqueue_job(job.id,{'type':job.type,'payload':job.payload})
+        publish_job_event(job.id,{'type':'status','status':'queued','jobId':job.id})
+    except Exception:
+        logger.warning('KB upload committed; queue hint unavailable for job %s',job.id)
     return doc
 
 
@@ -432,7 +415,7 @@ def delete_doc(
     doc_id: str,
     session: Session = Depends(get_session),
 ) -> dict[str, str]:
-    doc = session.get(KnowledgeDoc, doc_id)
+    doc = require_document(session, doc_id)
     if not doc:
         raise HTTPException(404, "doc not found")
     for r in session.exec(select(AnalysisReport).where(AnalysisReport.doc_id == doc_id)):
@@ -459,13 +442,12 @@ def delete_doc(
             delete_object(obj)
     except Exception:
         pass
-    if storage_uri.startswith("file://") or (
-        storage_uri and Path(storage_uri).exists() and str(Path(storage_uri).parent).startswith(str(UPLOAD_DIR))
-    ):
+    source_path = managed_source_path(storage_uri, UPLOAD_DIR)
+    if source_path is not None:
         try:
-            Path(storage_uri).unlink(missing_ok=True)
-        except Exception:
-            pass
+            source_path.unlink(missing_ok=True)
+        except OSError:
+            logger.warning('KB source cleanup failed for document %s', doc_id)
     try:
         from vector_store import delete_chunks
 
@@ -489,13 +471,13 @@ def analyze_doc(
     body: AnalyzeDocIn | None = None,
     session: Session = Depends(get_session),
 ) -> dict:
-    doc = session.get(KnowledgeDoc, doc_id)
+    doc = require_document(session, doc_id)
     if not doc:
         raise HTTPException(404, "doc not found")
     doc.status = "analyzing"
     doc.updated_at = utcnow()
     scope = body.analysis_scope if body else "sample"
-    job = Job(type="kb.analyze", payload={"docId": doc_id, "analysisScope": scope}, user_id=_user(), status="queued")
+    job = Job(type="kb.analyze", payload={"docId": doc_id, "analysisScope": scope, "sourceAdmission":source_pin(doc)}, user_id=_user(), status="queued")
     session.add(doc)
     session.add(job)
     session.commit()
@@ -513,8 +495,7 @@ def list_reports(
     doc_id: str,
     session: Session = Depends(get_session),
 ) -> list[AnalysisReport]:
-    if not session.get(KnowledgeDoc, doc_id):
-        raise HTTPException(404, "doc not found")
+    require_document(session, doc_id)
     return list(session.exec(select(AnalysisReport).where(AnalysisReport.doc_id == doc_id).order_by(AnalysisReport.created_at.desc())))
 
 
@@ -543,8 +524,10 @@ async def search_kb(
     include_web: bool | None = Query(None, alias="includeWeb"),
     session: Session = Depends(get_session),
 ) -> dict:
-    docs = list(session.exec(select(KnowledgeDoc)))
-    tropes = list(session.exec(select(TropeClip)))
+    docs = list(session.exec(select(KnowledgeDoc).where(KnowledgeDoc.user_id == _user())))
+    owned_ids = {doc.id for doc in docs}
+    tropes = [t for t in session.exec(select(TropeClip))
+              if t.source_doc_id is None or t.source_doc_id in owned_ids]
     ql = q.lower().strip()
 
     # 标题 / 标签兜底匹配（保留历史语义，与全文检索结果合并去重）
@@ -552,16 +535,14 @@ async def search_kb(
         d
         for d in docs
         if not ql
-        or ql in d.title.lower()
-        or any(ql in t.lower() for t in d.tags)
-        or (d.storage_uri and ql in (d.storage_uri or "").lower())
+        or query_matches_fields(q.strip(), [d.title, *(d.tags or [])])
     ]
 
     # 全文检索（FTS5 bigram + 文档向量 + RRF），主路径
     matches: list[dict] = []
     if ql:
         try:
-            matches = search_documents(session, ql, limit=20)
+            matches = search_documents(session, q.strip(), limit=20, owner_id=_user())
         except Exception as exc:  # noqa: BLE001
             matches = []
 
@@ -618,8 +599,7 @@ def get_graph(
     doc_id: str,
     session: Session = Depends(get_session),
 ) -> GraphSnapshot:
-    if not session.get(KnowledgeDoc, doc_id):
-        raise HTTPException(404, "doc not found")
+    require_document(session, doc_id)
     graph = session.exec(select(GraphSnapshot).where(GraphSnapshot.doc_id == doc_id)).first()
     if not graph:
         raise HTTPException(404, "graph not found")
@@ -793,7 +773,7 @@ def similar_docs(
     session: Session = Depends(get_session),
 ) -> dict:
     """按故事指纹返回相似书：梗/题材/金手指/情绪曲线/桥段标签的向量相似度。"""
-    doc = session.get(KnowledgeDoc, doc_id)
+    doc = require_document(session, doc_id)
     if not doc:
         raise HTTPException(404, "doc not found")
     fp = session.exec(
@@ -876,6 +856,7 @@ def bind_hotspot(
     h = session.get(Hotspot, hotspot_id)
     if not h:
         raise HTTPException(404, "hotspot not found")
+    guard_project_write(session, body.project_id)
     project = session.get(Project, body.project_id)
     if not project:
         raise HTTPException(404, "project not found")
@@ -968,7 +949,8 @@ def push_to_project(
     body: PushToProjectIn,
     session: Session = Depends(get_session),
 ) -> dict:
-    doc = session.get(KnowledgeDoc, doc_id)
+    doc = require_document(session, doc_id)
+    guard_project_write(session, body.project_id)
     project = session.get(Project, body.project_id)
     if not doc or not project:
         raise HTTPException(404, "doc or project not found")
@@ -1274,6 +1256,7 @@ def compose_swap(
 
     swap_plan_id = None
     if body.project_id:
+        guard_project_write(session, body.project_id)
         project = session.get(Project, body.project_id)
         if project:
             plan = SwapPlan(
@@ -1305,8 +1288,7 @@ def list_bindings(
     doc_id: str,
     session: Session = Depends(get_session),
 ) -> list[KbBinding]:
-    if not session.get(KnowledgeDoc, doc_id):
-        raise HTTPException(404, "doc not found")
+    require_document(session, doc_id)
     return list(
         session.exec(
             select(KbBinding).where(KbBinding.doc_id == doc_id).order_by(KbBinding.created_at.desc())
@@ -1320,11 +1302,11 @@ def revoke_binding(
     binding_id: str,
     session: Session = Depends(get_session),
 ) -> dict[str, str]:
-    if not session.get(KnowledgeDoc, doc_id):
-        raise HTTPException(404, "doc not found")
+    require_document(session, doc_id)
     binding = session.get(KbBinding, binding_id)
     if not binding or binding.doc_id != doc_id:
         raise HTTPException(404, "binding not found")
+    guard_project_write(session, binding.project_id)
     if binding.target_type == "swap_plan":
         target = session.get(SwapPlan, binding.target_id)
         if target:
@@ -1332,7 +1314,9 @@ def revoke_binding(
     elif binding.target_type == "artifact":
         target = session.get(Artifact, binding.target_id)
         if target:
-            session.delete(target)
+            guard_artifact_write(session, target)
+            target.deleted_at = utcnow()
+            session.add(target)
     session.delete(binding)
     session.commit()
     return {"status": "revoked"}
@@ -1350,6 +1334,7 @@ class SavedReportIn(APIModel):
 
 
 def _save_report(session, doc_id, report_type, body):
+    guard_project_write(session, body.project_id)
     run = session.get(AgentRun, body.run_id)
     source = run.input_json if run else {}
     if (not run or run.project_id != body.project_id or run.agent_id != "kb.report_pipeline"
@@ -1397,14 +1382,14 @@ def generate_report(
     body: SavedReportIn | None = None,
 ) -> AnalysisReport:
     """Enqueue single-report regeneration via analyze job (typed)."""
-    doc = session.get(KnowledgeDoc, doc_id)
+    doc = require_document(session, doc_id)
     if not doc:
         raise HTTPException(404, "doc not found")
     if body is not None:
         return _save_report(session, doc_id, report_type, body)
     job = Job(
         type="kb.analyze",
-        payload={"docId": doc_id, "reportType": report_type},
+        payload={"docId": doc_id, "reportType": report_type, "sourceAdmission":source_pin(doc)},
         user_id=_user(),
         status="queued",
     )

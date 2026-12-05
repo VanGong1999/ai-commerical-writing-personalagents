@@ -1,3 +1,4 @@
+import { useNavigate } from '@tanstack/react-router';
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Badge,
@@ -34,6 +35,7 @@ export function ProjectSnapshotsDrawer({
   onClose: () => void;
 }) {
   const qc = useQueryClient();
+  const nav = useNavigate();
   const [name, setName] = useState("手动快照");
   const [includeFullText, setIncludeFullText] = useState(true);
   const { data = [] } = useQuery({
@@ -101,9 +103,11 @@ export function ProjectSnapshotsDrawer({
           variant="ghost"
           onClick={() => void exportProjectJson(projectId!)}
         >
-          导出项目 JSON（备份 / 迁移）
+          导出本项目当前稿件 JSON
         </Button>
 
+        <Button onClick={() => { onClose(); void nav({ to: "/settings", hash: "backups" }); }}>完整备份与恢复（整个作品库）</Button>
+        <p className="muted">JSON 仅含项目与当前稿件；同库快照不替代独立备份。</p>
         <div className="divider" />
         <strong style={{ fontSize: "var(--fs-sm)" }}>历史快照（{data.length}）</strong>
         {data.length === 0 ? (

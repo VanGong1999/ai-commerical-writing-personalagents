@@ -11,6 +11,10 @@ from jsonschema import Draft202012Validator
 class IncompleteAgentOutput(ValueError):
     code = 'incomplete_model_output'
 
+    def __init__(self,message,*,validation=None):
+        super().__init__(message)
+        self.validation=validation
+
 
 def validate_agent_output(response: Any) -> None:
     raw = getattr(response, 'raw', None) or {}
@@ -33,6 +37,33 @@ def validate_agent_output(response: Any) -> None:
             raise IncompleteAgentOutput('模型仅返回思考内容，未生成有效回复。本轮未执行工具，请重试。')
 
 
+def _safe_name(value,limit=80):
+    return str(value).encode('utf-8',errors='backslashreplace').decode('utf-8')[:limit]
+
+
+def _reject_tool(name,args,schema,*,fallback_tool="<unknown>",unknown_path="/"):
+    """Persist schema locations/rules, never rejected argument values."""
+    errors=[]
+    if schema is None:
+        errors=[{'path':unknown_path,'rule':'unknown_tool'}]
+    elif not isinstance(args,dict):
+        errors=[{'path':'/','rule':'object_required'}]
+    else:
+        for error in Draft202012Validator(schema).iter_errors(args):
+            path='/'+'/'.join(_safe_name(part,64).replace('~','~0').replace('/','~1') for part in error.absolute_path)
+            item={'path':path[:256],'rule':_safe_name(error.validator,40)}
+            if error.validator=='required' and isinstance(error.instance,dict):
+                item['required']=[_safe_name(key,64) for key in error.validator_value if key not in error.instance][:6]
+            errors.append(item)
+            if len(errors)>=3:
+                break
+    if errors:
+        safe=_safe_name(name if schema is not None else fallback_tool)
+        summary='; '.join(error['path']+': '+error['rule'] for error in errors)
+        raise IncompleteAgentOutput(f'模型工具或参数无效：{safe}（{summary}）。本轮未执行工具，请修正参数后重试。',
+                                    validation={'tool':safe,'errors':errors})
+
+
 def validate_tool_batch(calls, tools):
     schemas = {tool['function']['name']: tool['function']['parameters'] for tool in tools}
     batch = []
@@ -52,12 +83,12 @@ def validate_tool_batch(calls, tools):
                 args = json.loads(args)
             except ValueError as exc:
                 raise IncompleteAgentOutput('模型工具参数 JSON 不完整') from exc
-        if not isinstance(args, dict) or name not in schemas or not Draft202012Validator(schemas[name]).is_valid(args):
-            raise IncompleteAgentOutput(f'模型工具或参数无效：{name}')
+        _reject_tool(name,args,schemas.get(name))
         if name in {'invoke_tool', 'tool_invoke'}:
             target = args['name']
-            if target not in schemas or target in {'invoke_tool', 'tool_invoke'} or not Draft202012Validator(schemas[target]).is_valid(args.get('args', {})):
-                raise IncompleteAgentOutput(f'模型工具或参数无效：{target}')
+            if target in {'invoke_tool','tool_invoke'}:
+                _reject_tool(target,args.get('args',{}),None,fallback_tool=name,unknown_path='/name')
+            _reject_tool(target,args.get('args',{}),schemas.get(target),fallback_tool=name,unknown_path='/name')
         batch.append((name, args))
     return batch
 

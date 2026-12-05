@@ -388,9 +388,28 @@ def reclaim_expired(session: Session, *, now: datetime | None = None, announce: 
     ]
     requeued = 0
     dead = 0
+    recovery_failed = 0
     for run in rows:
         prev_owner = run.lease_owner
-        _clear_lease(run)  # lease_version 保留：旧 worker 复活后写入会被 fencing 拒绝
+        # The selection is only a candidate list: a worker may renew/acquire or
+        # an operator may stop/pause before we reach this row. Claim the exact
+        # expired lease before changing status, jobs, or emitting recovery notes.
+        claimed = session.execute(
+            update(AgentRun).where(
+                AgentRun.id == run.id,
+                AgentRun.status == "running",
+                AgentRun.lease_version == run.lease_version,
+                AgentRun.lease_owner == prev_owner,
+                AgentRun.lease_until == run.lease_until,
+                AgentRun.lease_until < now,
+                AgentRun.control_signal == run.control_signal,
+            ).values(lease_owner=None, lease_until=None)
+            .execution_options(synchronize_session=False)
+        )
+        if claimed.rowcount != 1:
+            session.rollback()
+            continue
+        session.refresh(run)
         ckpt = dict(run.exec_checkpoint or {})
         if int(run.attempt or 0) >= int(run.max_attempts or 3):
             run.status = "dead"
@@ -418,9 +437,35 @@ def reclaim_expired(session: Session, *, now: datetime | None = None, announce: 
             session.commit()
             from .task_daemon import _enqueue_run
 
-            _enqueue_run(session, run)
-            requeued += 1
-            event_type = "run_reclaimed"
+            reclaimed_version = run.lease_version
+            try:
+                if not _enqueue_run(session, run):
+                    raise RuntimeError("recovery delivery unavailable")
+            except Exception:
+                # Keep the checkpoint and fence the old worker. Another invalid
+                # project or a failed dispatch must not block the remaining runs.
+                session.rollback()
+                paused = session.execute(update(AgentRun).where(
+                    AgentRun.id == run.id,
+                    AgentRun.lease_version == reclaimed_version,
+                    AgentRun.lease_owner.is_(None),
+                    AgentRun.status.in_({"running", "queued"}),
+                ).values(status="paused", progress_stage="恢复入队失败，检查项目与队列后继续")
+                  .execution_options(synchronize_session=False))
+                if paused.rowcount != 1:
+                    # Dispatch may have succeeded before a notification failed.
+                    # Respect a new lease or concurrent operator transition.
+                    session.rollback()
+                    continue
+                session.refresh(run)
+                _settle_run_jobs(session, run.id, "paused")
+                _note(session, run, {"reason": "recovery_enqueue_failed", "runId": run.id})
+                session.commit()
+                recovery_failed += 1
+                event_type = "run_recovery_failed"
+            else:
+                requeued += 1
+                event_type = "run_reclaimed"
         publish_task_event(
             {
                 "type": event_type,
@@ -435,7 +480,7 @@ def reclaim_expired(session: Session, *, now: datetime | None = None, announce: 
             try:
                 from .feishu_notify import announce_text
 
-                verb = "已判定失败（重试耗尽）" if event_type == "run_dead" else "已自动回收并从检查点恢复"
+                verb = {"run_dead": "已判定失败（重试耗尽）", "run_recovery_failed": "恢复入队失败，已暂停等待处理"}.get(event_type, "已自动回收并从检查点恢复")
                 announce_text(
                     session,
                     f"⚠️ Agent 实例 {run.agent_id} 心跳丢失，{verb}（尝试 {run.attempt}/{run.max_attempts}）",
@@ -443,7 +488,10 @@ def reclaim_expired(session: Session, *, now: datetime | None = None, announce: 
                 )
             except Exception:  # noqa: BLE001
                 logger.exception("lease reclaim announce failed")
-    return {"requeued": requeued, "dead": dead}
+    result = {"requeued": requeued, "dead": dead}
+    if recovery_failed:
+        result["recoveryFailed"] = recovery_failed
+    return result
 
 
 def _attention(run: AgentRun, expires_in_s: int | None) -> str | None:
@@ -540,10 +588,22 @@ def list_instances(
     project_id: str | None = None,
     include_finished: bool = False,
     limit: int = 60,
+    owner_user_id: str | None = None,
+    allowed_agent_ids: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    rows = list(session.exec(select(AgentRun).order_by(AgentRun.created_at.desc())))
+    query=select(AgentRun)
+    if owner_user_id:
+        from .models import Project,Conversation
+        from sqlalchemy import or_,and_
+        query=query.outerjoin(Project,AgentRun.project_id==Project.id).outerjoin(Conversation,AgentRun.conversation_id==Conversation.id).where(
+            or_(and_(Project.user_id==owner_user_id,Project.deleted_at.is_(None)),
+                and_(AgentRun.project_id.is_(None),Conversation.user_id==owner_user_id)))
+    rows = session.exec(query.order_by(AgentRun.created_at.desc()))
     out = []
     for r in rows:
+        if allowed_agent_ids:
+            from .personal_agent.confirmations.authority import agent_id_allowed
+            if not agent_id_allowed(r.agent_id,allowed_agent_ids):continue
         if project_id and r.project_id != project_id:
             continue
         v = lifecycle_state(r)

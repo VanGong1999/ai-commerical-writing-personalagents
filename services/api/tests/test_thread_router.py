@@ -6,7 +6,7 @@ from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine
 
 from app.agent_inbox import claim_pending, steer_mailbox
-from app.models import AgentRun, Conversation
+from app.models import AgentRun, Conversation,Project,Bot
 from app.seed import DEMO_USER
 from app.thread_router import (
     project_thread_key,
@@ -25,7 +25,10 @@ SQLModel.metadata.create_all(engine)
 
 def test_steer_when_run_active():
     with Session(engine) as session:
-        conv = Conversation(user_id=DEMO_USER, source="assistant", title="t")
+        actor=Bot(owner_user_id=DEMO_USER,name="订阅同事",trust_level=2)
+        if not session.get(Project,"p1"):session.add(Project(id="p1",user_id=DEMO_USER,title="订阅作品",format="manju",stage="S0_SETUP"))
+        session.add(actor)
+        conv = Conversation(user_id=DEMO_USER, source="assistant", title="t",bot_id=actor.id,project_id="p1")
         session.add(conv)
         session.commit()
         session.refresh(conv)

@@ -3,10 +3,11 @@
 设计要点（对齐 docs/prd/02-knowledge-base-prd.md 第 7 节「检索栈」）：
 - 关键词：SQLite FTS5（`unicode61`）+ 自写 CJK bigram 分词，写入侧与查询侧共用同一套
   分词器，避免词表漂移；ASCII/Latin 单词整体保留（不做 bigram）。
-- 语义：文档级 256 维 feature-hash 向量（bigram + 单字 bag），无需外部 embedding 即可
-  做词汇重叠召回；embedding API 可用时由上层决定是否覆盖（此处不依赖）。
+- 重排：文档级 256 维 feature-hash 向量（bigram + 单字 bag）只重排已具备原文或标题
+  证据的候选；它不是语义 embedding，不能独立扩展召回。
 - 融合：Reciprocal Rank Fusion（RRF，k=60），关键词通道权重高于向量通道（精确优先）。
-- 单字查询 / 零命中兜底：对 `raw` 列做 LIKE 精确子串回退（等价 grep 语义）。
+- 单字查询 / 零命中兜底：同一 Unicode 忽略大小写匹配器核对原文与当前标题；
+  ASCII 标识要求词边界。所有者和完整词证据均在候选截断前过滤。
 
 本模块只依赖 `app.db.engine`（与 api / job-worker 共享同一 SQLite），不依赖任何
 外部服务，故在无 Redis / MinIO / Milvus 时也可独立工作。
@@ -14,13 +15,16 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 import hashlib
 import json
 import logging
 import math
 import re
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable
+from kb_index_authority import DDL as _BINDING_DDL, bind_index, validity_checker
 
 logger = logging.getLogger("kb_retrieval")
 
@@ -132,27 +136,40 @@ def split_query_terms(query: str) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-def segment_text(text: str, *, min_chapters: int = 3, chunk_size: int = 1500, overlap: int = 120) -> list[tuple[str, str]]:
-    """按章节/分集头切分，返回 (locator, body)。结构过少时退化为固定窗口。"""
-    text = re.sub(r"\r\n?", "\n", text or "").strip()
+def _segment_spans(source: str, *, min_chapters: int = 3, chunk_size: int = 1500, overlap: int = 120):
+    """Return normalized slices with exact offsets in the unmodified source."""
+    normalized = re.sub(r"\r\n?", "\n", source or "")
+    leading = len(normalized) - len(normalized.lstrip())
+    text = normalized.strip()
+    # CRLF loses one code point; a bare CR only changes its value.
+    removed = [match.start() - i for i, match in enumerate(re.finditer(r"\r\n", source or ""))]
+
+    def segment(locator, start, end, trim=False):
+        body = text[start:end]
+        if trim:
+            start += len(body) - len(body.lstrip())
+            body = body.strip()
+        normalized_start = leading + start
+        return locator, body, normalized_start + bisect_left(removed, normalized_start)
+
     if not text:
-        return [("", "")]
+        return [("", "", 0)]
     heads = list(_CHAPTER_HEAD.finditer(text))
     if len(heads) >= min_chapters:
-        segs: list[tuple[str, str]] = []
-        if heads[0].start() > 0:
-            lead = text[: heads[0].start()].strip()
-            if lead:
-                segs.append(("卷首/简介", lead))
-        for i, h in enumerate(heads):
-            start = h.start()
+        result = []
+        if heads[0].start() > 0 and text[:heads[0].start()].strip():
+            result.append(segment("卷首/简介", 0, heads[0].start(), True))
+        for i, head in enumerate(heads):
             end = heads[i + 1].start() if i + 1 < len(heads) else len(text)
-            body = text[start:end].strip()
-            if body:
-                segs.append((h.group(0).strip()[:60], body))
-        return segs
+            result.append(segment(head.group(0).strip()[:60], head.start(), end, True))
+        return result
     step = max(1, chunk_size - overlap)
-    return [("", text[i : i + chunk_size]) for i in range(0, len(text), step)]
+    return [segment("", i, i + chunk_size) for i in range(0, len(text), step)]
+
+
+def segment_text(text: str, **kwargs) -> list[tuple[str, str]]:
+    """按章节/分集头切分；结构过少时退化为固定窗口。"""
+    return [(locator, body) for locator, body, _ in _segment_spans(text, **kwargs)]
 
 
 # ---------------------------------------------------------------------------
@@ -212,6 +229,10 @@ _VEC_DDL = (
     "doc_id TEXT PRIMARY KEY, vector TEXT NOT NULL)"
 )
 
+_POSITION_DDL = """CREATE TABLE IF NOT EXISTS kb_segment_positions (
+    fts_rowid INTEGER PRIMARY KEY, doc_id TEXT NOT NULL,
+    source_offset INTEGER NOT NULL, source_hash TEXT NOT NULL)"""
+
 
 def ensure_index() -> None:
     from app.db import engine
@@ -219,28 +240,41 @@ def ensure_index() -> None:
     with engine.begin() as conn:
         conn.exec_driver_sql(_FTS_DDL)
         conn.exec_driver_sql(_VEC_DDL)
+        conn.exec_driver_sql(_POSITION_DDL)
+        conn.exec_driver_sql(_BINDING_DDL)
 
 
-def index_document(doc_id: str, title: str, text: str) -> dict[str, Any]:
+def index_document(doc_id: str, title: str, text: str, *, guard=None, on_indexed=None, source_document=None, file_snapshot=None) -> dict[str, Any]:
     """索引一篇文档：删除旧索引 → 写入 FTS 切片 → 写入文档向量。幂等。"""
     from app.db import engine
 
-    segs = segment_text(text)
+    segs = _segment_spans(text)
+    source_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
     idx_title = index_tokens(title)
     with engine.begin() as conn:
+        if guard is not None:
+            guard(conn, write=True)
         conn.exec_driver_sql(_FTS_DDL)
         conn.exec_driver_sql(_VEC_DDL)
+        conn.exec_driver_sql(_POSITION_DDL)
+        bind_index(conn, doc_id, source_document=source_document, file_snapshot=file_snapshot)
         conn.exec_driver_sql(f"DELETE FROM {FTS_TABLE} WHERE doc_id = ?", (doc_id,))
-        for locator, body in segs:
-            conn.exec_driver_sql(
+        conn.exec_driver_sql("DELETE FROM kb_segment_positions WHERE doc_id = ?", (doc_id,))
+
+        for locator, body, source_offset in segs:
+            inserted = conn.exec_driver_sql(
                 f"INSERT INTO {FTS_TABLE} (title, body, doc_id, locator, raw) VALUES (?,?,?,?,?)",
                 (idx_title, index_tokens(body), doc_id, locator, body),
             )
+            conn.exec_driver_sql("INSERT INTO kb_segment_positions VALUES (?,?,?,?)",
+                                 (inserted.lastrowid, doc_id, source_offset, source_hash))
         vec = feature_vector(_sample_text(text))
         conn.exec_driver_sql(
             f"INSERT OR REPLACE INTO {DOC_VECTOR_TABLE} (doc_id, vector) VALUES (?,?)",
             (doc_id, json.dumps(vec)),
         )
+        if on_indexed is not None:
+            on_indexed(conn)
     return {"docId": doc_id, "segments": len(segs), "backend": "sqlite-fts5"}
 
 
@@ -251,6 +285,8 @@ def delete_document_index(doc_id: str) -> None:
     with engine.begin() as conn:
         conn.exec_driver_sql(f"DELETE FROM {FTS_TABLE} WHERE doc_id = ?", (doc_id,))
         conn.exec_driver_sql(f"DELETE FROM {DOC_VECTOR_TABLE} WHERE doc_id = ?", (doc_id,))
+        conn.exec_driver_sql("DELETE FROM kb_segment_positions WHERE doc_id = ?", (doc_id,))
+        conn.exec_driver_sql("DELETE FROM kb_index_bindings WHERE doc_id = ?", (doc_id,))
 
 
 # ---------------------------------------------------------------------------
@@ -263,75 +299,104 @@ def _escape_like(s: str) -> str:
 
 
 def _build_match(terms: list[str]) -> str | None:
-    """构建 FTS5 MATCH 表达式：词内 bigram OR，词间 AND；单字词跳过（走 LIKE 兜底）。"""
+    """构建 FTS5 MATCH 表达式：词内与词间均 AND；中文单字走原文匹配兜底。"""
     clauses: list[str] = []
     for t in terms:
-        multi = [tok for tok in query_tokens(t) if len(tok) > 1 and '"' not in tok]
+        multi = [tok for tok in query_tokens(t) if (len(tok) > 1 or _WORD.fullmatch(tok)) and '"' not in tok]
         if not multi:
             continue
-        clauses.append("(" + " OR ".join(f'"{tok}"' for tok in multi) + ")")
+        clauses.append("(" + " AND ".join(f'"{tok}"' for tok in multi) + ")")
     return " AND ".join(clauses) if clauses else None
 
 
-def _fts_search(query: str, limit: int) -> tuple[list[str], dict[str, list[dict[str, Any]]]]:
-    """关键词检索：FTS5 bigram；无结果或纯单字时回退 raw LIKE（grep 语义）。
+@lru_cache(maxsize=256)
+def _term_pattern(term: str):
+    left = r'(?<![A-Za-z0-9_])' if re.match(r'[A-Za-z0-9_]', term[:1]) else ''
+    right = r'(?![A-Za-z0-9_])' if re.match(r'[A-Za-z0-9_]', term[-1:]) else ''
+    return re.compile(left + re.escape(term) + right, re.IGNORECASE)
 
-    返回 (按相关度排序的 doc_id 列表, doc_id -> 切片详情)。
-    """
+
+def _term_present(term: str, text: str) -> bool:
+    return _term_pattern(term).search(text or '') is not None
+
+
+def query_matches_fields(query: str, fields: Iterable[str]) -> bool:
+    values = list(fields)
+    return all(any(_term_present(term, value) for value in values) for term in split_query_terms(query))
+
+
+def _fts_search(query: str, limit: int, owner_id: str | None = None) -> tuple[list[str], dict[str, list[dict[str, Any]]]]:
+    """Require literal evidence, filtering live ownership before candidate limits."""
     from app.db import engine
-
-    terms = split_query_terms(query)
+    terms = list(dict.fromkeys(t.strip() for t in split_query_terms(query)))
     if not terms:
         return [], {}
-    rows: list[tuple[str, str, str, float | None]] = []
+    clauses = ['(kb_evidence_term(?, kb_fts.raw) OR kb_evidence_term(?, d.title))' for _ in terms]
+    clauses.append('kb_source_valid(b.owner,b.uri_hash,b.source_hash,b.file_json,d.user_id,d.storage_uri,d.hash)')
+    parameters = [value for term in terms for value in (term, term)]
+    if owner_id is not None:
+        clauses.append('d.user_id = ?')
+        parameters.append(owner_id)
+    evidence = ' AND '.join(clauses)
+    base = (f'FROM {FTS_TABLE} JOIN knowledgedoc d ON d.id = {FTS_TABLE}.doc_id '
+            'JOIN kb_index_bindings b ON b.doc_id = d.id '
+            f'LEFT JOIN kb_segment_positions p ON p.fts_rowid = {FTS_TABLE}.rowid ')
     match = _build_match(terms)
+    source_valid = validity_checker()
+
+    def fetch(match_expression):
+        rank = f'bm25({FTS_TABLE})' if match_expression else '0.0'
+        where = f'{FTS_TABLE} MATCH ? AND ' if match_expression else ''
+        # Materialize bm25 while the FTS cursor is active, then cap slices per
+        # document before the global limit so one long book cannot fill the page.
+        sql = (f'WITH ranked AS MATERIALIZED (SELECT {FTS_TABLE}.doc_id, locator, raw, '
+               f'{rank} AS r, d.title, p.source_offset, p.source_hash, '
+               'b.owner AS binding_owner,b.uri_hash,b.source_hash AS binding_hash,b.file_json ' + base
+               + f'WHERE {where}{evidence}), '
+               'numbered AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY doc_id ORDER BY r) AS n FROM ranked) '
+               'SELECT doc_id, locator, raw, r, title, source_offset, source_hash, '
+               'binding_owner,uri_hash,binding_hash,file_json FROM numbered '
+               'WHERE n <= 3 ORDER BY r LIMIT ?')
+        args = ((match_expression,) if match_expression else ()) + tuple(parameters) + (limit * 24,)
+        with engine.connect() as conn:
+            conn.connection.driver_connection.create_function('kb_evidence_term', 2, _term_present, deterministic=True)
+            conn.connection.driver_connection.create_function('kb_source_valid', 7, source_valid)
+            return conn.exec_driver_sql(sql, args).fetchall()
+
+    rows = []
     if match:
         try:
-            with engine.connect() as conn:
-                rows = [
-                    (r[0], r[1], r[2], float(r[3]) if r[3] is not None else None)
-                    for r in conn.exec_driver_sql(
-                        f"SELECT doc_id, locator, raw, bm25({FTS_TABLE}) AS r "
-                        f"FROM {FTS_TABLE} WHERE {FTS_TABLE} MATCH ? ORDER BY r LIMIT ?",
-                        (match, limit * 8),
-                    ).fetchall()
-                ]
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("fts search failed, fallback to LIKE: %s", exc)
-            rows = []
-
+            rows = fetch(match)
+        except Exception as exc:
+            logger.warning('fts unavailable; checking literal source evidence: %s', type(exc).__name__)
     if not rows:
-        with engine.connect() as conn:
-            like_clauses = " AND ".join([f"raw LIKE ? ESCAPE '\\'"] * len(terms))
-            params = tuple(f"%{_escape_like(t)}%" for t in terms)
-            rows = [
-                (r[0], r[1], r[2], None)
-                for r in conn.exec_driver_sql(
-                    f"SELECT doc_id, locator, raw FROM {FTS_TABLE} WHERE {like_clauses} LIMIT ?",
-                    (*params, limit * 8),
-                ).fetchall()
-            ]
-
-    # 聚合到文档：每文档保留 bm25 最优的若干切片
-    by_doc: dict[str, list[dict[str, Any]]] = {}
-    for doc_id, locator, raw, rank in rows:
-        by_doc.setdefault(doc_id, []).append(
-            {"docId": doc_id, "locator": locator, "raw": raw or "", "rank": rank}
-        )
-    for doc_id in by_doc:
-        by_doc[doc_id].sort(key=lambda h: (h["rank"] if h["rank"] is not None else 0.0))
-    return list(by_doc.keys()), by_doc
+        rows = fetch(None)
+    by_doc = {}
+    for doc_id, locator, raw, rank, title, source_offset, source_hash, binding_owner, uri_hash, binding_hash, file_json in rows:
+        if not all(_term_present(term, raw) or _term_present(term, title) for term in terms):
+            continue
+        hits = by_doc.setdefault(doc_id, [])
+        if len(hits) < 3:
+            hits.append({'docId':doc_id,'locator':locator,'raw':raw or '', 'rank':rank,
+                         'bodyTerms':[term for term in terms if _term_present(term, raw)],
+                         'titleTerms':[term for term in terms if _term_present(term, title)],
+                         'sourceOffset':source_offset, 'sourceHash':source_hash,
+                         'sourceBinding':(binding_owner, uri_hash, binding_hash, file_json)})
+    return list(by_doc), by_doc
 
 
-def _vector_search(query: str, limit: int) -> list[str]:
+def _vector_search(query: str, limit: int, candidate_ids: list[str] | None = None) -> list[str]:
     from app.db import engine
 
+    if candidate_ids == []:
+        return []
     qvec = feature_vector(query)
     scored: list[tuple[str, float]] = []
     try:
         with engine.connect() as conn:
+            where = " WHERE doc_id IN (" + ",".join("?" for _ in candidate_ids) + ")" if candidate_ids is not None else ""
             rows = conn.exec_driver_sql(
-                f"SELECT doc_id, vector FROM {DOC_VECTOR_TABLE}"
+                f"SELECT doc_id, vector FROM {DOC_VECTOR_TABLE}" + where, tuple(candidate_ids or [])
             ).fetchall()
     except Exception as exc:  # noqa: BLE001
         logger.warning("vector search skipped: %s", exc)
@@ -359,25 +424,13 @@ def _make_snippet(raw: str, query: str, radius: int = 80) -> str:
     raw = (raw or "").strip()
     if not raw:
         return ""
-    needles: set[str] = set()
-    for term in split_query_terms(query):
-        needles.add(term)
-        if len(term) >= 2:
-            needles.update(term[i : i + 2] for i in range(len(term) - 1))
-        for ch in term:
-            if _CJK.fullmatch(ch):
-                needles.add(ch)
-    best = -1
-    for n in needles:
-        if not n:
-            continue
-        idx = raw.find(n)
-        if idx != -1 and (best == -1 or idx < best):
-            best = idx
+    matches = [match for term in split_query_terms(query) if (match := _term_pattern(term).search(raw))]
+    best = min((match.start() for match in matches), default=-1)
+    matched_end = max((match.end() for match in matches if match.start() == best), default=best+2)
     if best == -1:
         return raw[: radius * 2]
     start = max(0, best - radius)
-    end = min(len(raw), best + radius + 2)
+    end = min(len(raw), matched_end + radius)
     prefix = "…" if start > 0 else ""
     suffix = "…" if end < len(raw) else ""
     return prefix + raw[start:end].replace("\n", " ").strip() + suffix
@@ -398,6 +451,7 @@ def search_documents(
     limit: int = 8,
     mode: str = "hybrid",
     max_snippets: int = 3,
+    owner_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """混合检索入口：返回按 RRF 得分排序的文档命中，含片段与 locator。
 
@@ -413,33 +467,50 @@ def search_documents(
 
     ensure_index()
     mode_l = (mode or "hybrid").lower()
-    kw_ranked, fts_by_doc = (
-        _fts_search(query, limit) if mode_l in {"keyword", "hybrid"} else ([], {})
-    )
-    vec_ranked = _vector_search(query, limit) if mode_l in {"vector", "hybrid"} else []
+    kw_ranked, fts_by_doc = _fts_search(query, limit, owner_id)
+    vec_ranked = _vector_search(query, limit, kw_ranked) if mode_l in {"vector", "hybrid"} else []
 
     if mode_l == "keyword":
         fused = [(doc_id, 0.0) for doc_id in kw_ranked]
     elif mode_l == "vector":
-        fused = [(doc_id, 0.0) for doc_id in vec_ranked]
+        fused = [(doc_id, 0.0) for doc_id in vec_ranked if doc_id in fts_by_doc]
     else:
         # 混合模式：关键词通道无命中时不再单独采纳 feature-hash 向量
         # （无真实 embedding 时向量即 bigram 哈希，关键词已覆盖其信号，避免碰撞噪声）。
         if not kw_ranked:
             fused = []
         else:
-            fused = _rrf(kw_ranked, vec_ranked)
+            fused = _rrf(kw_ranked, [doc_id for doc_id in vec_ranked if doc_id in fts_by_doc])
 
     top = fused[:limit]
     if not top:
         return []
 
     ids = [doc_id for doc_id, _ in top]
-    docs = {d.id: d for d in session.exec(select(KnowledgeDoc).where(KnowledgeDoc.id.in_(ids))).all()}
+    docs = {d.id: d for d in session.exec(select(KnowledgeDoc).where(KnowledgeDoc.id.in_(ids))
+                                        .execution_options(populate_existing=True)).all()}
+    still_valid = validity_checker()
 
     out: list[dict[str, Any]] = []
     for doc_id, score in top:
         d = docs.get(doc_id)
+        if d is None or (owner_id is not None and d.user_id != owner_id):
+            continue
+        evidence = fts_by_doc.get(doc_id) or []
+        if not evidence or not all(still_valid(*hit['sourceBinding'], d.user_id, d.storage_uri, d.hash)
+                                   for hit in evidence):
+            continue
+        body_terms = list(dict.fromkeys(term for hit in evidence for term in hit.get('bodyTerms', [])))
+        title_terms = list(dict.fromkeys(term for hit in evidence for term in hit.get('titleTerms', [])))
+        read_hint = {'docId':doc_id, 'sourceScope':'documents', 'limit':2400}
+        if body_terms:
+            # The read endpoint accepts at most 500 Unicode code points. A literal
+            # prefix still locates real body evidence without inventing an offset.
+            first_hit = next(hit for hit in evidence if hit.get('bodyTerms'))
+            read_hint['query'] = max(first_hit['bodyTerms'], key=len)[:500]
+            if first_hit.get('sourceOffset') is not None and first_hit.get('sourceHash'):
+                read_hint.update(offset=first_hit['sourceOffset'], expectedHash=first_hit['sourceHash'])
+        else:read_hint['offset'] = 0
         sources: list[str] = []
         if doc_id in kw_ranked:
             sources.append("fts")
@@ -456,6 +527,8 @@ def search_documents(
                 "snippets": _snippets_for_doc(doc_id, query, fts_by_doc, max_snippets),
                 "matchedTerms": split_query_terms(query),
                 "sources": sources,
+                "matchEvidence": {"bodyTerms":body_terms,"titleTerms":title_terms},
+                "readHint": read_hint,
             }
         )
     return out

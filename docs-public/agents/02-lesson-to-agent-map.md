@@ -1,7 +1,7 @@
 # 课程 → Agent / Skill 映射
 
-细粒度以 [`04-fine-grained-agents-skills-tools.md`](./04-fine-grained-agents-skills-tools.md) 为准；短剧更深见 [`05-duanju-charlie-agents-skills-tools.md`](./05-duanju-charlie-agents-skills-tools.md)。  
-「AI 批量出候选、人筛选」落地对照见 [`../prd/30-batch-inspiration-audit.md`](../prd/30-batch-inspiration-audit.md)。
+细粒度以 [实际岗位注册表](../../packages/agent-runtime/src/registry.ts) 为准；短剧更深见 [短剧阶段实现](../../packages/agent-runtime/src/stages.ts)。
+「AI 批量出候选、人筛选」落地对照见 [功能差距与拆解](../prd/03-feature-gap-analysis.md)。
 
 ---
 
@@ -62,7 +62,7 @@
 
 ## 三、其他课程（补充映射）
 
-> 细拆与吸收程度见 [`07-course-ingestion-gap-report.md`](./07-course-ingestion-gap-report.md)。主链 Agents 以 [`registry.ts`](../../packages/agent-runtime/src/registry.ts) / [`09-remaining-closed.md`](./09-remaining-closed.md) 为准（≈104）。下列为补充课程映射；**未 1:1 全量注册者按别名/合并声明**，非「多数未注册」。
+> 细拆与吸收程度见 [岗位详细规格](03-detailed-agent-specs.md)。主链 Agents 以 [`registry.ts`](../../packages/agent-runtime/src/registry.ts) / [实际岗位注册表](../../packages/agent-runtime/src/registry.ts) 为准（≈104）。下列为补充课程映射；**未 1:1 全量注册者按别名/合并声明**，非「多数未注册」。
 
 ### 3.1 查理老师的十五步写一个好故事
 
@@ -97,7 +97,7 @@
 
 | 主题 | 主要 Agents / Skills |
 |------|----------------------|
-| 男频长篇引擎（顺序闸/五段简介/主线≠核心/不卡文十条/循环倒推/搭台子/里程碑） | 领域 `MaleLongEngineWorkflow` + UI `KgmMaleLongPanels`；`male.opening` / `male.upgrade_loop` / `male.gold_finger` / `male.risk`；PRD [`../prd/31-kuanggengmao-male-long-deepen.md`](../prd/31-kuanggengmao-male-long-deepen.md) |
+| 男频长篇引擎（顺序闸/五段简介/主线≠核心/不卡文十条/循环倒推/搭台子/里程碑） | 领域 `MaleLongEngineWorkflow` + UI `KgmMaleLongPanels`；`male.opening` / `male.upgrade_loop` / `male.gold_finger` / `male.risk`；PRD [男频长篇领域实现](../../packages/domain/src/nines-workflow.ts) |
 | 女频四换三（挂 Depth） | `FemaleLongDepth.fourSwapThree` → `swap.master` / `swap.plan` |
 | 日更节奏、信息差期待 | `hook.suspense_design`、LengthDecay；里程碑人工勾选（不接番茄 API） |
 | 总纲 / 细纲 / 开篇吸引力 | `struct.master_outline`、`struct.beat_sheet`、`male.opening` |
@@ -115,7 +115,7 @@
 
 ## 四、双课叠加的「必做差异化」
 
-短剧交付：**Revise20 + GenderPath + Beat20 + SceneTriple + LogicAck**  
-漫剧交付：**CoreHook 批量筛选 + DeAI + HookPresence + FormatContract**  
-全能卡点：**SolutionFanout + Visualize + DialogueVoice**（查理 AI 课）  
+短剧交付：**Revise20 + GenderPath + Beat20 + SceneTriple + LogicAck**
+漫剧交付：**CoreHook 批量筛选 + DeAI + HookPresence + FormatContract**
+全能卡点：**SolutionFanout + Visualize + DialogueVoice**（查理 AI 课）
 全能防崩：**ChunkPolicy + BibleGuard + 人工采纳位**（九格）

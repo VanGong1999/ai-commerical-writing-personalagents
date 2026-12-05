@@ -460,6 +460,7 @@ async def _run_chat(
             "chat_id": chat_id,
             "project_id": conv.project_id,
             "mention_bot_ids": mention_bot_ids or [],
+            "requestedDispatch": route.get('requestedDispatch'),
         },
         target_bot_id=target_bot_id or getattr(conv, "bot_id", None),
     )

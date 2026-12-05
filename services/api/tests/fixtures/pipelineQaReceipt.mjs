@@ -2,10 +2,12 @@
 import assert from 'node:assert/strict';
 import { api } from '../../../agent-worker/src/apiClient.js';
 import { runAgentJob } from '../../../agent-worker/src/runSession.js';
+import {apiProof} from '../../../agent-worker/test/helpers/apiAcceptance.mjs';
 
 const [projectId, runId, manuscriptId] = process.argv.slice(2);
 const articles = [], steps = [];
 for (const key of Object.keys(api)) if (typeof api[key] === 'function') api[key] = async () => [];
+api.getAcceptanceEnvironment=async()=>apiProof();
 api.appendRunStep = async (_id, step) => steps.push(step);
 api.getRunReplay = async () => ({steps:[...steps]});
 api.getProject = async () => ({id:projectId,format:'manju',progress:{}});

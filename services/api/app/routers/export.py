@@ -92,6 +92,8 @@ async def translate_artifact(
     row = session.get(Artifact, artifact_id)
     if not row or row.project_id != project_id:
         raise HTTPException(404, "artifact not found")
+    from ..project_lifecycle import guard_artifact_write
+    guard_artifact_write(session, row, lock=False)
     expected = row.version
     if body.expected_version is not None and body.expected_version != expected:
         raise HTTPException(409, detail={"code": "version_conflict", "currentVersion": expected,
@@ -131,6 +133,7 @@ async def translate_artifact(
     if not translated.strip():
         raise HTTPException(502, "翻译返回为空，请重试")
 
+    guard_artifact_write(session, row)
     body_json = dict(row.body_json or {})
     body_json["english"] = translated
     body_json["englishAt"] = utcnow().isoformat()

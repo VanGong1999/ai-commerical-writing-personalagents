@@ -91,10 +91,16 @@ TOOL_META: dict[str, dict[str, Any]] = {
         "security": "safe",
     },
     "payoff_ledger": {
-        "label": "伏笔台账",
+        "label": "更新伏笔台账",
         "category": "圣经与记忆",
-        "description": "查询/更新伏笔埋点与回收状态。",
+        "description": "更新伏笔埋点与回收状态，需要写权限。只读查询使用 payoff_ledger_read。",
         "security": "safe",
+    },
+    "payoff_ledger_read": {
+        "label": "查询伏笔台账",
+        "category": "圣经与记忆",
+        "description": "读取或审计已保存台账，不创建、不更新内容。",
+        "security": "readonly",
     },
     "kb_search": {
         "label": "知识库检索",
@@ -309,10 +315,12 @@ def normalize_tool_name(name: str) -> str:
 
 
 def lookup_tool(name: str) -> dict[str, Any]:
+    from .tool_policies import tool_policy
     raw = normalize_tool_name(name)
+    policy = tool_policy(raw)
     meta = TOOL_META.get(raw) or TOOL_META.get(raw.replace("_", ".")) or TOOL_META.get(raw.replace(".", "_"))
     if meta:
-        return {"id": raw, **meta}
+        return {"id": raw, **meta, **({"security":"readonly" if policy['effect']=='none' else 'safe'} if policy else {})}
     # 启发式分类
     cat = "其他"
     if raw.startswith("artifact") or raw.startswith("export"):
@@ -338,17 +346,18 @@ def lookup_tool(name: str) -> dict[str, Any]:
         "label": raw,
         "category": cat,
         "description": f"工具 {raw}",
-        "security": "safe",
+        "security": "readonly" if policy and policy['effect']=='none' else "safe",
     }
 
 
 def tools_catalog_for(names: list[str] | None = None) -> list[dict[str, Any]]:
+    from .tool_policies import native_tool_names
     if names:
         return [lookup_tool(n) for n in names]
     # 全量已知 + 去重
     seen: set[str] = set()
     out: list[dict[str, Any]] = []
-    for k in TOOL_META:
+    for k in [*TOOL_META,*native_tool_names()]:
         item = lookup_tool(k)
         if item["id"] in seen:
             continue

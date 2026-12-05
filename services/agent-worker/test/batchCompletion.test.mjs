@@ -1,3 +1,6 @@
+import {beforeEach as beforeApiAcceptance} from 'node:test';
+import {apiProof,installApiAcceptance} from './helpers/apiAcceptance.mjs';
+beforeApiAcceptance(t=>installApiAcceptance(t));
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {DatabaseSync} from 'node:sqlite';
@@ -31,7 +34,7 @@ for (const [name, artifacts, reuseArtifactIds, count, type = 'core_hook'] of [
   ['one group', [group], [], 10],
   ['mixed rows', [{...group, bodyJson:{items:[...rows.slice(0,8), {candidate:rows[8]}, {...rows[9], motivation:''}]}}], [], 9],
   ['empty or malformed containers', [[], null, 'invalid', Array(10).fill({})].map((items,i) => ({...group,id:'bad'+i,bodyJson:{items}})), [], 0],
-  ['inactive and foreign', ['archived','rejected'].map(status=>({...group,id:status,status})).concat({...group,createdByRunId:'old'}), ['archived'], 0],
+  ['inactive and foreign', ['archived','rejected'].map(status=>({...group,id:status,status})).concat({...group,createdByRunId:'old'}), [], 0],
   ['authorized reuse', [{...group, createdByRunId:'old'}], [groupId], 10],
   ['wrapped legacy candidate', [{...group, bodyJson:{candidate:{
     titleHook:'老秤', coreHook:'守门人发现签收时间异常', openingStructure:'对照两张签收单',
@@ -48,7 +51,7 @@ for (const [name, artifacts, reuseArtifactIds, count, type = 'core_hook'] of [
     const create = t.mock.method(api,'createArtifact',async () => assert.fail('unexpected artifact_create'));
     const doneContract = type === 'core_hook' ? agent.doneContract : [{type:'artifact_count',artifact:type,min:10}];
     const tools = createWritingTools({projectId:'p',runId:'r',parentAgentId:agent.id, allowlist:agent.tools,
-      doneContract,completionScope:{runId:'r',reuseArtifactIds},publish(){}});
+      doneContract,completionScope:{runId:'r',projectId:'p',reuseArtifactIds,reuseArtifactVersions:Object.fromEntries(reuseArtifactIds.map(id=>[id,1]))},publish(){}});
     const execute = (name,args) => tools.find(tool => tool.name === name).execute('call',args);
     assert.equal((await execute('done_check',{})).details.ok, false);
     for (const name of ['Schema','ChunkPolicy']) {
@@ -69,13 +72,14 @@ for (const end of ['done_check','model stop','max turns','archived before receip
     'resumed batch closes from ' + end + ' with only the original version';
   test(name, async t => {
     for (const key of Object.keys(api)) {
-      if (typeof api[key] === 'function' && key !== 'listArtifacts') t.mock.method(api,key,async () => []);
+      if (key!=='getAcceptanceEnvironment' && typeof api[key] === 'function' && key !== 'listArtifacts') t.mock.method(api,key,async () => []);
     }
     const directory = mkdtempSync(join(tmpdir(),'batch-closure-'));
     t.after(() => rmSync(directory,{recursive:true,force:true}));
     const compact = end === 'model stop';
     for (const [key,value] of Object.entries({AGENT_SESSION_ROOT:directory,
-      AGENT_COMPACT_TRIGGER_TOKENS:compact ? '1' : '1000000', AGENT_HANDOFF_AFTER_COMPACTIONS:'1', AGENT_LLM_COMPACTION:'false'})) {
+      AGENT_COMPACT_TRIGGER_TOKENS:compact ? '1' : '1000000', AGENT_HANDOFF_AFTER_COMPACTIONS:'1', AGENT_LLM_COMPACTION:'false',
+      LLM_CONTEXT_WINDOW_TOKENS:'65536'})) {
       const previous = process.env[key];
       process.env[key] = value;
       t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
@@ -97,7 +101,8 @@ for (const end of ['done_check','model stop','max turns','archived before receip
         ['gate_run',{name:'ChunkPolicy',payload:{artifactId:groupId}}],['done_check',{}]][requests.length-1] || [];
       const stop = end === 'model stop' && requests.length >= 3;
       return {choices:[{finish_reason:stop ? 'stop' : 'tool_calls', message:stop ? {content:'候选已交付。'} :
-        {tool_calls:[{id:'new-'+requests.length,type:'function',function:{name,arguments:JSON.stringify(args)}}]}}]};
+        {content:compact && requests.length === 1 ? 'historical observation '.repeat(450) : null,
+          tool_calls:[{id:'new-'+requests.length,type:'function',function:{name,arguments:JSON.stringify(args)}}]}}]};
     };
     const events = [];
     const running = runAgentJob({job:{id:'j',projectId:'p',leaseVersion:3,attempts:1,payload:{maxTurns:end === 'max turns' ? 2 : 3}},
@@ -139,14 +144,83 @@ for (const end of ['done_check','model stop','max turns','archived before receip
     assert.equal(receipt.leaseVersion,3);
     assert.deepEqual(receipt.terminalResult,result);
     assert.equal(logged.some(s => s.kind === 'tool_call' && s.payload.name === 'artifact_create'),false);
+    // Receipt reconstruction retires older native groups and preserves the last
+    // complete group; artifact identity/version remain bound to the ledger.
+    assert.ok(logged.some(s => s.kind === 'recovery' && s.payload.action === 'reconstructed_from_receipts'));
+    assert.ok(requests[0].some(m=>m.role === 'user' && m.content?.startsWith('## Compacted Context')));
+    assert.ok(requests[0].some(m=>m.role === 'tool' && m.tool_call_id === 'previous-5'));
+    assert.ok(requests[0].some(m=>m.content?.includes('core_hook=10')));
+    assert.ok(events.some(e=>e.gates?.some(g=>g.message?.includes('core_hook×10'))));
     if (compact) {
       const journals = api.putMemoryFile.mock.calls.map(call=>call.arguments[0]).filter(file=>file.path.includes('/journal/handoff-'));
-      assert.ok(journals.at(-1).content.includes('Done Contract 全部通过'));
-      assert.ok(!journals.at(-1).content.includes('copy-'));
-    } else {
-      assert.ok(requests[0].some(m=>m.role === 'tool' && m.tool_call_id === 'previous-0'));
-      assert.ok(requests[0].some(m=>m.content?.includes('core_hook=10')));
-      assert.ok(events.some(e=>e.gates?.some(g=>g.message?.includes('core_hook×10'))));
+      assert.ok(journals.length > 0);
+      const produced = journals.at(-1).content.split('### 已产出 artifact\n')[1].split('### 近期结论')[0];
+      assert.equal(produced.trim(), '- ' + groupId);
+      assert.ok(requests.at(-1).some(m=>m.role === 'tool' && m.tool_call_id === 'new-2'));
+      assert.ok(requests.at(-1).some(m=>m.role === 'assistant' && m.tool_calls?.some(c=>c.id === 'new-2')));
     }
   });
 }
+
+for (const drift of [false,true]) test('explicit reused versions reach the receipt and reject late drift: '+drift,async t=>{
+  for (const key of Object.keys(api)) if(key!=='getAcceptanceEnvironment'&&typeof api[key]==='function') t.mock.method(api,key,async()=>[]);
+  const directory=mkdtempSync(join(tmpdir(),'reuse-version-'));
+  const previous=process.env.AGENT_SESSION_ROOT;process.env.AGENT_SESSION_ROOT=directory;
+  t.after(()=>{if(previous===undefined)delete process.env.AGENT_SESSION_ROOT;else process.env.AGENT_SESSION_ROOT=previous;rmSync(directory,{recursive:true,force:true});});
+  const row={...group,createdByRunId:'old'};
+  const db=persisted(t,[row]);
+  api.getRunReplay=async()=>({steps:[]});
+  api.getProject=async()=>({id:'p',format:'manju',progress:{}});
+  let calls=0;
+  api.agentChat=async()=>{
+    const [name,args]=[['gate_run',{name:'Schema',payload:{artifactId:groupId}}],['gate_run',{name:'ChunkPolicy',payload:{artifactId:groupId}}],['done_check',{}]][calls++]||['done_check',{}];
+    return {choices:[{finish_reason:'tool_calls',message:{content:null,tool_calls:[{id:'check-'+calls,type:'function',function:{name,arguments:JSON.stringify(args)}}]}}]};
+  };
+  const opts={job:{id:'j',projectId:'p',leaseVersion:1,payload:{maxTurns:4}},run:{id:'reuse-run',agentId:agent.id,inputJson:{format:'manju',reuseArtifactIds:[groupId],reuseArtifactVersions:{[groupId]:1}}},publish:event=>{
+    if(drift&&event.phase==='done_exit'&&event.ok)db.prepare('UPDATE artifacts SET row=?').run(JSON.stringify({...row,version:2}));
+  }};
+  if(drift){
+    await assert.rejects(runAgentJob(opts),e=>e.code==='RUN_CONTRACT_CHANGED'&&e.retryable===false);
+    assert.ok(!api.appendRunStep.mock.calls.some(c=>c.arguments[1].payload.terminalResult?.status==='succeeded'));
+  }else{
+    const result=await runAgentJob(opts);
+    assert.equal(result.status,'succeeded');assert.deepEqual(result.outputVersions,{[groupId]:1});
+    assert.equal(api.createArtifact.mock.callCount(),0);
+    const saved=api.appendRunStep.mock.calls.map(c=>c.arguments[1]).find(s=>s.payload.terminalResult)?.payload.terminalResult;
+    assert.deepEqual(saved.outputVersions,{[groupId]:1});
+    // A completed, non-orchestrator role must also recheck reused versions.
+    api.getRunReplay=async()=>({steps:[{kind:'receipt',payload:{jobId:'j',terminalResult:saved}}]});
+    db.prepare('UPDATE artifacts SET row=?').run(JSON.stringify({...row,version:2}));
+    const before=calls;
+    await assert.rejects(runAgentJob(opts),e=>['RUN_CONTRACT_CHANGED','SUBAGENT_OUTPUT_STALE'].includes(e.code));
+    assert.equal(calls,before);
+  }
+});
+
+test('author revalidation enforces read-only tools and fresh done checks even when default enforcement is off',async t=>{
+ const {revalidationPolicy}=await import('../../../packages/agent-runtime/src/revalidation.ts');
+ const writer=getAgent('topic.logline_title');
+ for(const key of Object.keys(api))if(key!=='getAcceptanceEnvironment'&&typeof api[key]==='function')t.mock.method(api,key,async()=>[]);
+ const directory=mkdtempSync(join(tmpdir(),'author-recheck-'));
+ const prior={root:process.env.AGENT_SESSION_ROOT,done:process.env.AGENT_ENFORCE_DONE,compact:process.env.AGENT_COMPACT_TRIGGER_TOKENS,handoffs:process.env.AGENT_HANDOFF_AFTER_COMPACTIONS,llm:process.env.AGENT_LLM_COMPACTION,window:process.env.LLM_CONTEXT_WINDOW_TOKENS};
+ process.env.AGENT_SESSION_ROOT=directory;process.env.AGENT_ENFORCE_DONE='false';process.env.AGENT_COMPACT_TRIGGER_TOKENS='1';process.env.AGENT_HANDOFF_AFTER_COMPACTIONS='1';process.env.AGENT_LLM_COMPACTION='false';process.env.LLM_CONTEXT_WINDOW_TOKENS='65536';
+ t.after(()=>{for(const [key,value] of [['AGENT_SESSION_ROOT',prior.root],['AGENT_ENFORCE_DONE',prior.done],['AGENT_COMPACT_TRIGGER_TOKENS',prior.compact],['AGENT_HANDOFF_AFTER_COMPACTIONS',prior.handoffs],['AGENT_LLM_COMPACTION',prior.llm],['LLM_CONTEXT_WINDOW_TOKENS',prior.window]])if(value===undefined)delete process.env[key];else process.env[key]=value;rmSync(directory,{recursive:true,force:true});});
+ const row={id:groupId,projectId:'p',type:'logline',createdByRunId:'old',version:1,status:'candidate',bodyJson:{titles:[{text:'重生破产前夜'}],logline:'重生后谈判夺回公司。'}};
+ persisted(t,[row]);api.getRunReplay=async()=>({steps:Array.from({length:6},(_,i)=>[
+  {seq:i*2+1,kind:'tool_call',turnId:'history-'+i,payload:{name:'artifact_list',id:'old-read-'+i,args:{},turn_id:'history-'+i}},
+  {seq:i*2+2,kind:'tool_result',turnId:'history-'+i,payload:{name:'artifact_list',id:'old-read-'+i,status:'done',result:JSON.stringify([{...row,bodyMarkdown:'historical observation '.repeat(500)}]),turn_id:'history-'+i}}
+ ]).flat()});api.getProject=async()=>({id:'p',format:'manju',progress:{}});
+ const binding={sourceRootRunId:'old',sourceOwnerRunId:'old',sourceProof:'a'.repeat(64),agentId:writer.id,definitionHash:revalidationPolicy(writer).definitionHash,artifactVersions:{[groupId]:1}};
+ t.mock.method(api,'getRevalidationAdmission',async()=>binding);
+ let calls=0;
+ api.agentChat=async()=>{
+  const [name,args]=[['artifact_create',{type:'logline',title:'不应创建',bodyMarkdown:'重复候选',bodyJson:row.bodyJson}],['gate_run',{name:'Schema',payload:{artifactId:groupId}}],['gate_run',{name:'TitleClarityGate',payload:{artifactId:groupId}}],['done_check',{}]][calls++]||['done_check',{}];
+  return {choices:[{finish_reason:'tool_calls',message:{content:calls===1?'historical observation '.repeat(500):null,tool_calls:[{id:'recheck-'+calls,type:'function',function:{name,arguments:JSON.stringify(args)}}]}}]};
+ };
+ const result=await runAgentJob({job:{id:'j',projectId:'p',leaseVersion:1,payload:{maxTurns:5,revalidation:binding}},run:{id:'recheck',agentId:writer.id,inputJson:{format:'manju',revalidationOf:binding,reuseArtifactIds:[groupId],reuseArtifactVersions:binding.artifactVersions}},publish(){}});
+ assert.equal(result.status,'succeeded');assert.deepEqual(result.outputVersions,binding.artifactVersions);
+ assert.equal(result.receipt.acceptance.enforcement.enforceDoneContract,true);
+ assert.equal(api.createArtifact.mock.callCount(),0);assert.equal(api.putMemoryFile.mock.callCount(),0);
+ assert.match(result.receipt.handoff,/"handoffs":[1-9]/, 'forced context handoff remains observable');
+ assert.ok(api.appendRunStep.mock.calls.some(c=>c.arguments[1].kind==='tool_result'&&c.arguments[1].payload.name==='done_check'));
+});

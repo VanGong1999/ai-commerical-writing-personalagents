@@ -54,7 +54,7 @@ export function runStepForEvent(event, runId, agentId) {
         "context", "gate", "gates", "policy", "subagent", "usage", "recovery",
         "ledger", "steer", "model_call", "model_response", "compaction", "handoff",
         "done_check", "repair", "tool_clear", "dispatch", "agent_status", "watchdog",
-        "run_start", "run_end", "receipt",
+        "run_start", "run_end", "receipt", "read_progress", "budget_handoff",
       ]).has(type)) return { kind: type, actor, payload: { ...payload } };
       return null;
   }

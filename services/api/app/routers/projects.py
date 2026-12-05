@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 from typing import Any
+from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlmodel import Session, select
-from sqlalchemy import update
+from sqlalchemy import update, delete, or_
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..db import get_session
+from ..project_lifecycle import guard_project_write, guard_artifact_write
 from ..models import (
     ActivityLog,
     AgentRun,
@@ -97,7 +99,10 @@ def _generation_actor(session: Session, project_id: str, run_id: str | None, def
     if not run_id:
         return default
     run = session.get(AgentRun, run_id)
-    if not run or run.project_id != project_id or run.status != "running":
+    if not run:
+        from ..nested_generation import nested_generation_actor
+        return nested_generation_actor(session, project_id, run_id)
+    if run.project_id != project_id or run.status != "running":
         raise ValueError("invalid_generation_run")
     return f"agent:{run.id}"
 
@@ -139,6 +144,7 @@ def recover_current_version(session: Session, *, user_id: str, project_id: str,
     art = session.get(Artifact, artifact_id)
     if not project or project.user_id != user_id or not art or art.project_id != project_id:
         raise ValueError("project_boundary:artifact")
+    guard_artifact_write(session, art)
     if art.version != expected_version:
         raise HTTPException(409, "artifact_version_conflict")
     return _capture_baseline(session, art, "explicit repair", expected_version)
@@ -171,8 +177,9 @@ def list_projects(
     q: str | None = None,
     genre: str | None = None,
     session: Session = Depends(get_session),
+    trash: bool = False,
 ) -> list[Project]:
-    stmt = select(Project).order_by(Project.last_opened_at.desc())
+    stmt = select(Project).where(Project.deleted_at.is_not(None) if trash else Project.deleted_at.is_(None)).order_by(Project.last_opened_at.desc())
     rows = list(session.exec(stmt))
     # 评测沙箱项目不进入普通列表 / 看板
     if status != "eval_sandbox":
@@ -310,6 +317,8 @@ def get_project(
     project = session.get(Project, project_id)
     if not project:
         raise HTTPException(404, "project not found")
+    if project.deleted_at is not None:
+        raise HTTPException(410, "project_trashed")
     project.last_opened_at = utcnow()
     session.add(project)
     session.commit()
@@ -326,10 +335,26 @@ def patch_project(
     project = session.get(Project, project_id)
     if not project:
         raise HTTPException(404, "project not found")
+    guard_project_write(session, project_id)
+    session.refresh(project)
     data = body.model_dump(exclude_unset=True)
+    expected = data.pop("expected_logline", None)
+    previous_meta = dict(project.cover_meta or {})
+    if expected is not None and str(previous_meta.get("logline") or "") != expected:
+        raise HTTPException(409, "synopsis_version_conflict")
     new_stage = data.pop("stage", None)
-    for k, v in data.items():
-        setattr(project, k, v)
+    if data.get("cover_meta") is not None:
+        data["cover_meta"] = {**previous_meta, **data["cover_meta"]}
+    data["updated_at"] = utcnow()
+    conditions = [Project.id == project_id, Project.deleted_at.is_(None), Project.updated_at == project.updated_at]
+    if expected is not None:
+        conditions.append(Project.cover_meta == previous_meta)
+    changed = session.execute(update(Project).where(*conditions).values(**data)
+                              .execution_options(synchronize_session=False))
+    if changed.rowcount != 1:
+        session.rollback()
+        raise HTTPException(409, "project_version_conflict")
+    session.refresh(project)
     if new_stage is not None:
         _set_stage(session, project, new_stage, actor="user", reason="手动推进/调整阶段")
     project.updated_at = utcnow()
@@ -339,35 +364,130 @@ def patch_project(
     return project
 
 
+def _stop_project_work(session: Session, project_id: str) -> None:
+    """Fence workers in the same transaction as trash; restore never resumes work."""
+    from ..models import ScheduledTask
+    from ..schedule_lifecycle import schedule_project_scopes
+    for task in session.exec(select(ScheduledTask)).all():
+        if project_id in schedule_project_scopes(session, task):
+            task.enabled, task.next_run_at = False, None
+            session.add(task)
+    now = utcnow()
+    terminal = {"succeeded", "failed", "cancelled", "dead", "completed"}
+    for job in session.exec(select(Job).where(Job.project_id == project_id)).all():
+        if job.status not in terminal:
+            job.status, job.finished_at, job.error = "cancelled", now, "作品已移入回收站"
+            session.add(job)
+    for run in session.exec(select(AgentRun).where(AgentRun.project_id == project_id)).all():
+        if run.status not in terminal:
+            run.status, run.finished_at, run.control_signal = "cancelled", now, "stop"
+            run.lease_version += 1
+            run.lease_owner, run.lease_until = None, None
+            session.add(run)
+
+
+def _trash_project_row(session: Session, project_id: str) -> Project:
+    # Take the same parent lock as ordinary writes before loading trash state.
+    session.execute(update(Project).where(Project.id == project_id).values(status=Project.status)
+                    .execution_options(synchronize_session=False))
+    row = session.get(Project, project_id)
+    if not row:
+        raise HTTPException(404, "project not found")
+    session.refresh(row)
+    return row
+
+
+def _recovery_manifest(session: Session, project_id: str) -> dict:
+    artifacts = session.exec(select(Artifact).where(Artifact.project_id == project_id)).all()
+    ids = [artifact.id for artifact in artifacts]
+    return {
+        "artifactVersions": {artifact.id: artifact.version for artifact in artifacts},
+        "versionSnapshotIds": list(session.exec(select(ArtifactVersion.id).where(ArtifactVersion.artifact_id.in_(ids)))) if ids else [],
+        "projectSnapshotIds": list(session.exec(select(ProjectSnapshot.id).where(ProjectSnapshot.project_id == project_id))),
+        "referencesRetained": True,
+    }
+
+
 @router.delete("/{project_id}")
-def delete_project(
+def delete_project(project_id: str, session: Session = Depends(get_session)) -> dict:
+    project = _trash_project_row(session, project_id)
+    if project.deleted_at is None:
+        _stop_project_work(session, project_id)
+        project.deleted_at = utcnow()
+        session.add(project)
+        _log_activity(session, actor="user", action="project_trash", summary=f"移入回收站 {project.title}",
+                      project_id=project_id, detail={"restorable": True, "retention": "until explicit purge",
+                                             "manifest": _recovery_manifest(session, project_id)})
+    session.commit()
+    return {"status": "trashed"}
+
+
+@router.post("/{project_id}/restore", response_model=ProjectOut)
+def restore_project(project_id: str, session: Session = Depends(get_session)) -> Project:
+    project = _trash_project_row(session, project_id)
+    project.deleted_at = None
+    session.add(project)
+    _log_activity(session, actor="user", action="project_restore", summary=f"恢复 {project.title}", project_id=project_id)
+    session.commit()
+    session.refresh(project)
+    return project
+
+
+@router.delete("/{project_id}/purge")
+def purge_project(
     project_id: str,
     session: Session = Depends(get_session),
 ) -> dict[str, str]:
-    project = session.get(Project, project_id)
+    project = _trash_project_row(session, project_id)
     if not project:
         raise HTTPException(404, "project not found")
-    arts = session.exec(select(Artifact).where(Artifact.project_id == project_id)).all()
-    art_ids = [a.id for a in arts]
-    if art_ids:
-        for av in session.exec(select(ArtifactVersion).where(ArtifactVersion.artifact_id.in_(art_ids))).all():
-            session.delete(av)
-    for a in arts:
-        session.delete(a)
-    for model in (
-        AgentRun,
-        Job,
-        UsageEvent,
-        MemoryFile,
-        KbBinding,
-        ProjectSnapshot,
-        ProjectStageEvent,
-        SwapPlan,
-        TaskProposal,
-        AnalyticsSnapshot,
-    ):
-        for row in session.exec(select(model).where(model.project_id == project_id)).all():
-            session.delete(row)
+    if project.deleted_at is None:
+        raise HTTPException(409, "trash_required_before_purge")
+    _log_activity(session, actor="user", action="project_purge", summary=f"永久删除 {project.title}",
+                  project_id=project_id, detail={"deletedProjectId": project_id, "scope": "project, artifacts, versions, snapshots, jobs, runs, related records",
+                                             "manifest": _recovery_manifest(session, project_id)})
+    from ..models import ScheduledTask
+    from ..schedule_lifecycle import schedule_project_scopes
+    for task in session.exec(select(ScheduledTask)).all():
+        if project_id in schedule_project_scopes(session, task):
+            session.delete(task)
+    from .. import models
+    run_ids = list(session.exec(select(AgentRun.id).where(AgentRun.project_id == project_id)))
+    artifact_ids = list(session.exec(select(Artifact.id).where(Artifact.project_id == project_id)))
+    object_ids = list(session.exec(select(models.OntoObject.rid).where(models.OntoObject.project_id == project_id)))
+    conversation_ids = list(session.exec(select(models.Conversation.id).where(models.Conversation.project_id == project_id)))
+    # Older writing jobs used this canonical conversation without creating a
+    # Conversation row. Do not claim unrelated shared bot conversations merely
+    # because one of the project's runs happened there.
+    conversation_ids = list(set(conversation_ids) | {f"project:{project_id}"})
+    memory_prefix = f"/memories/projects/{project_id}/"
+    memory_paths = list(session.exec(select(MemoryFile.path).where(or_(
+        MemoryFile.project_id == project_id, MemoryFile.path.startswith(memory_prefix, autoescape=True)))))
+    # History can outlive a removed current file, so capture canonical historical
+    # paths independently rather than relying only on present MemoryFile rows.
+    memory_paths = list(set(memory_paths) | set(session.exec(select(models.MemoryVersion.path).where(
+        models.MemoryVersion.path.startswith(memory_prefix, autoescape=True)))))
+    store_ids = list(session.exec(select(models.MemoryStore.id).where(or_(
+        (models.MemoryStore.kind == "project") & (models.MemoryStore.scope_ref == project_id),
+        (models.MemoryStore.kind == "session") & models.MemoryStore.scope_ref.in_(conversation_ids)))))
+    dream_ids = list(session.exec(select(models.DreamJob.id).where(models.DreamJob.project_id == project_id)))
+    # Purge the full owned graph, including execution/ontology rows that older
+    # physical deletion omitted. Shared knowledge documents remain untouched.
+    for table in reversed(Project.metadata.sorted_tables):
+        if table.name in {"project", "activitylog"}:
+            continue
+        conditions = []
+        for field, values in (("project_id", [project_id]), ("run_id", run_ids),
+                              ("artifact_id", artifact_ids), ("backing_artifact_id", artifact_ids),
+                              ("rid", object_ids), ("from_rid", object_ids), ("to_rid", object_ids),
+                              ("conversation_id", conversation_ids), ("path", memory_paths),
+                              ("store_id", store_ids), ("dream_job_id", dream_ids)):
+            if field in table.c and values:
+                conditions.append(table.c[field].in_(values))
+        if table.name == "memorystore" and store_ids:
+            conditions.append(table.c.id.in_(store_ids))
+        if conditions:
+            session.execute(delete(table).where(or_(*conditions)))
     # 操作审计不随项目物理删除：代理人/用户代操作需可追溯（Hermes/OpenClaw 账本语义）
     for row in session.exec(select(ActivityLog).where(ActivityLog.project_id == project_id)).all():
         row.project_id = None
@@ -377,6 +497,7 @@ def delete_project(
         session.add(row)
     session.delete(project)
     session.commit()
+    session.expire_all()
     return {"status": "deleted"}
 
 
@@ -385,51 +506,67 @@ def list_artifacts(
     project_id: str,
     type: str | None = Query(default=None, alias="type"),
     session: Session = Depends(get_session),
+    trash: bool = False,
 ) -> list[Artifact]:
-    if not session.get(Project, project_id):
+    project = session.get(Project, project_id)
+    if not project:
         raise HTTPException(404, "project not found")
-    rows = list(session.exec(select(Artifact).where(Artifact.project_id == project_id)))
+    if project.deleted_at is not None and not trash:
+        return []
+    rows = list(session.exec(select(Artifact).where(Artifact.project_id == project_id,
+        Artifact.deleted_at.is_not(None) if trash else Artifact.deleted_at.is_(None))))
     if type:
         rows = [a for a in rows if a.type == type]
     return rows
 
 
-def _record_content_edit(session: Session, artifact: Artifact, previous_version: int, content_changed: bool) -> None:
-    project = session.get(Project, artifact.project_id)
-    if not project:
-        return
-    # Artifact writers hold their versioned write lock here. Flush any earlier
-    # edits in this transaction, then reload the approval map after acquiring it.
+def _record_content_edits(session: Session, edits: list[tuple[Artifact, int, bool]]) -> None:
+    """Invalidate a batch once, reading dependency IDs rather than project bodies."""
+    grouped = {}
+    for artifact, previous, changed in edits:
+        grouped.setdefault(artifact.project_id, []).append((artifact, previous, changed))
     session.flush()
-    session.refresh(project, attribute_names=["progress"])
-    progress = dict(project.progress or {})
-    versions = dict(progress.get("logicAckVersions") or {})
-    if not content_changed:
-        if versions.get(artifact.id) == previous_version:
-            versions[artifact.id] = artifact.version
-            progress["logicAckVersions"] = versions
-    else:
-        artifact.adopted_at = None
-        if artifact.status == "adopted":
-            artifact.status = "draft"
-        session.add(artifact)
-        progress.update({"logicAck": False, "logicAckAt": None, "logic_ack": 0, "logic_ack_at": None})
-        reviews = dict(progress.get("artifactReviewRequired") or {})
-        descendants = {artifact.id}
-        rows = list(session.exec(select(Artifact).where(Artifact.project_id == project.id)))
-        while True:
-            next_ids = {row.id for row in rows if row.parent_id in descendants and row.id not in descendants}
-            if not next_ids:
-                break
-            descendants.update(next_ids)
-        progress["logicAckVersions"] = {aid: version for aid, version in versions.items() if aid not in descendants}
-        for descendant_id in descendants - {artifact.id}:
-            reviews[descendant_id] = {"sourceArtifactId": artifact.id, "sourceVersion": artifact.version,
+    for project_id, entries in grouped.items():
+        project = session.get(Project, project_id)
+        if not project:
+            continue
+        session.refresh(project, attribute_names=["progress"])
+        progress = dict(project.progress or {})
+        versions = dict(progress.get("logicAckVersions") or {})
+        roots = {artifact.id: artifact for artifact, _, changed in entries if changed}
+        invalidated = set(roots)
+        if roots:
+            links = {}
+            for identity, parent in session.exec(select(Artifact.id, Artifact.parent_id).where(Artifact.project_id == project_id)):
+                links.setdefault(parent, []).append(identity)
+            reviews = dict(progress.get("artifactReviewRequired") or {})
+            for identity, root in roots.items():
+                pending = list(links.get(identity, [])); seen = {identity}
+                while pending:
+                    child = pending.pop()
+                    if child in seen:
+                        continue
+                    seen.add(child); invalidated.add(child)
+                    reviews[child] = {"sourceArtifactId": identity, "sourceVersion": root.version,
                                       "reason": "上游内容已修改，请人工复核"}
-        progress["artifactReviewRequired"] = reviews
-    project.progress = progress
-    project.updated_at = utcnow()
-    session.add(project)
+                    pending.extend(links.get(child, []))
+                root.adopted_at = None
+                if root.status == "adopted":
+                    root.status = "draft"
+                session.add(root)
+            progress.update({"logicAck": False, "logicAckAt": None, "logic_ack": 0, "logic_ack_at": None,
+                             "artifactReviewRequired": reviews})
+            versions = {identity: version for identity, version in versions.items() if identity not in invalidated}
+        for artifact, previous, changed in entries:
+            if not changed and artifact.id not in invalidated and versions.get(artifact.id) == previous:
+                versions[artifact.id] = artifact.version
+        if roots or versions != (progress.get("logicAckVersions") or {}):
+            progress["logicAckVersions"] = versions
+        project.progress = progress; project.updated_at = utcnow(); session.add(project)
+
+
+def _record_content_edit(session: Session, artifact: Artifact, previous_version: int, content_changed: bool) -> None:
+    _record_content_edits(session, [(artifact, previous_version, content_changed)])
 
 
 @router.patch("/{project_id}/artifacts/{artifact_id}", response_model=ArtifactOut)
@@ -445,9 +582,11 @@ def patch_artifact(
 def _patch_artifact(project_id: str, artifact_id: str, body: PatchArtifactIn, session: Session,
                     *, actor: str = "user", candidate_conditions: tuple = ()) -> Artifact:
     body = body.model_dump(by_alias=True, exclude_unset=True)
+    guard_project_write(session, project_id)
     row = session.get(Artifact, artifact_id)
     if not row or row.project_id != project_id:
         raise HTTPException(404, "artifact not found")
+    guard_artifact_write(session, row)
     from ..ontology.runtime import is_action_only_artifact_type, sync_artifact_to_object
 
     via = bool(body.get("viaOntologyAction") or body.get("via_ontology_action"))
@@ -466,11 +605,36 @@ def _patch_artifact(project_id: str, artifact_id: str, body: PatchArtifactIn, se
     if expected != row.version:
         raise HTTPException(409, detail={"code": "version_conflict", "currentVersion": row.version,
                                          "message": "稿件已更新，请比较差异后再保存"})
+    generation_run_id = body.get("generationRunId")
+    if generation_run_id:
+        if "status" in body:
+            raise HTTPException(422, "恢复修订不能改变候选采纳状态")
+        from ..retained_artifacts import retained_revision_actor
+        try:
+            actor = retained_revision_actor(session, project_id, generation_run_id, row, expected, body.get('generationLeaseVersion'))
+        except ValueError as exc:
+            session.rollback()
+            raise HTTPException(409, str(exc)) from exc
     changes: dict[str, Any] = {"version": row.version + 1, "updated_at": utcnow()}
     for key in ("title", "bodyMarkdown", "body_markdown", "bodyJson", "body_json", "status"):
         if key in body:
             field = {"bodyMarkdown": "body_markdown", "bodyJson": "body_json"}.get(key, key)
             changes[field] = body[key]
+    if row.type == "scene":
+        payload = changes.get("body_json", row.body_json)
+        if "body_json" in changes and (payload is None or not isinstance(payload, dict)):
+            raise HTTPException(422, "scene_body_required")
+        script = (payload or {}).get("script_body")
+        if "body_markdown" in changes:
+            if "body_json" in changes and isinstance(script, str) and script != changes["body_markdown"]:
+                raise HTTPException(422, "scene_body_conflict")
+            changes["body_json"] = {**(payload or {}), "script_body": changes["body_markdown"]}
+        elif "body_json" in changes and isinstance(script, str):
+            changes["body_markdown"] = script
+        elif "body_json" in changes:
+            raise HTTPException(422, "scene_body_required")
+        if isinstance(changes.get("body_json"), dict) and "bodyMarkdown" in changes["body_json"]:
+            changes["body_json"]["bodyMarkdown"] = changes.get("body_markdown", row.body_markdown)
     content_changed = any(key in changes and changes[key] != getattr(row, key)
                           for key in ("body_markdown", "body_json"))
     if content_changed:
@@ -565,6 +729,7 @@ def create_artifact(
     body: CreateArtifactIn,
     session: Session = Depends(get_session),
 ) -> Artifact:
+    guard_project_write(session, project_id)
     if not session.get(Project, project_id):
         raise HTTPException(404, "project not found")
     from ..ontology.runtime import is_action_only_artifact_type, sync_artifact_to_object
@@ -639,7 +804,38 @@ def create_artifact(
 
 
 @router.delete("/{project_id}/artifacts/{artifact_id}")
-def delete_artifact(
+def delete_artifact(project_id: str, artifact_id: str, session: Session = Depends(get_session)) -> dict:
+    guard_project_write(session, project_id)
+    art = session.get(Artifact, artifact_id)
+    if not art or art.project_id != project_id:
+        raise HTTPException(404, "artifact not found")
+    if art.deleted_at is None:
+        _stop_project_work(session, project_id)
+        art.deleted_at = utcnow()
+        session.add(art)
+        _log_activity(session, actor="user", action="artifact_trash", summary=f"移入回收站 {art.title}",
+                      project_id=project_id, detail={"artifact_id": art.id, "version": art.version})
+    session.commit()
+    return {"status": "trashed"}
+
+
+@router.post("/{project_id}/artifacts/{artifact_id}/restore", response_model=ArtifactOut)
+def restore_artifact(project_id: str, artifact_id: str, session: Session = Depends(get_session)) -> Artifact:
+    guard_project_write(session, project_id)
+    art = session.get(Artifact, artifact_id)
+    if not art or art.project_id != project_id:
+        raise HTTPException(404, "artifact not found")
+    art.deleted_at = None
+    session.add(art)
+    _log_activity(session, actor="user", action="artifact_restore", summary=f"恢复 {art.title}",
+                  project_id=project_id, detail={"artifact_id": art.id, "version": art.version})
+    session.commit()
+    session.refresh(art)
+    return art
+
+
+@router.delete("/{project_id}/artifacts/{artifact_id}/purge")
+def purge_artifact(
     project_id: str,
     artifact_id: str,
     session: Session = Depends(get_session),
@@ -647,14 +843,25 @@ def delete_artifact(
     art = session.get(Artifact, artifact_id)
     if not art or art.project_id != project_id:
         raise HTTPException(404, "artifact not found")
+    guard_project_write(session, project_id)
+    if art.deleted_at is None:
+        raise HTTPException(409, "trash_required_before_purge")
     _log_activity(
         session,
         actor="user",
-        action="artifact_discard",
-        summary=f"淘汰 {art.title}",
+        action="artifact_purge",
+        summary=f"永久删除 {art.title}",
         project_id=project_id,
         detail={"artifact_id": art.id, "type": art.type},
     )
+    from ..models import OntoObject, OntoObjectVersion, OntoLink
+    objects = session.exec(select(OntoObject).where(OntoObject.backing_artifact_id == art.id)).all()
+    for obj in objects:
+        for link in session.exec(select(OntoLink).where(or_(OntoLink.from_rid == obj.rid, OntoLink.to_rid == obj.rid))).all():
+            session.delete(link)
+        for version in session.exec(select(OntoObjectVersion).where(OntoObjectVersion.rid == obj.rid)).all():
+            session.delete(version)
+        session.delete(obj)
     for av in session.exec(
         select(ArtifactVersion).where(ArtifactVersion.artifact_id == artifact_id)
     ).all():
@@ -686,10 +893,11 @@ def create_snapshot(
     body: CreateSnapshotIn,
     session: Session = Depends(get_session),
 ) -> ProjectSnapshot:
+    guard_project_write(session, project_id)
     project = session.get(Project, project_id)
     if not project:
         raise HTTPException(404, "project not found")
-    arts = list(session.exec(select(Artifact).where(Artifact.project_id == project_id)).all())
+    arts = list(session.exec(select(Artifact).where(Artifact.project_id == project_id, Artifact.deleted_at.is_(None))).all())
     snap = ProjectSnapshot(
         project_id=project_id,
         name=body.name,
@@ -733,12 +941,14 @@ def restore_snapshot(
     snapshot_id: str,
     session: Session = Depends(get_session),
 ) -> Project:
+    guard_project_write(session, project_id)
     project = session.get(Project, project_id)
     if not project:
         raise HTTPException(404, "project not found")
     snap = session.get(ProjectSnapshot, snapshot_id)
     if not project or not snap or snap.project_id != project_id:
         raise HTTPException(404, "project or snapshot not found")
+    _stop_project_work(session, project_id)
     # 回滚前先存当前状态快照，避免误操作丢失
     cur_arts = list(session.exec(select(Artifact).where(Artifact.project_id == project_id)).all())
     session.add(
@@ -756,6 +966,7 @@ def restore_snapshot(
                     "type": a.type,
                     "title": a.title,
                     "status": a.status,
+                    "deleted_at": a.deleted_at.isoformat() if a.deleted_at else None,
                     "body_markdown": a.body_markdown,
                     "body_json": a.body_json,
                     "parent_id": a.parent_id,
@@ -784,6 +995,8 @@ def restore_snapshot(
         if artifact is None:
             artifact = Artifact(id=artifact_id, project_id=project_id, type=str(item.get("type") or "other"),
                                 title=str(item.get("title") or "未命名"))
+        deleted_at = item.get("deleted_at")
+        artifact.deleted_at = datetime.fromisoformat(deleted_at) if deleted_at else None
         artifact.title = str(item.get("title") or "未命名")
         artifact.type = str(item.get("type") or "other")
         artifact.status = "draft" if item.get("status") == "adopted" else str(item.get("status") or "draft")
@@ -799,7 +1012,8 @@ def restore_snapshot(
         restored_versions[artifact_id] = next_version
     for artifact_id, artifact in current.items():
         if artifact_id not in restored_ids:
-            session.delete(artifact)
+            artifact.deleted_at = artifact.deleted_at or utcnow()
+            session.add(artifact)
     _set_stage(session, project, snap.stage, actor="user", reason=f"恢复快照「{snap.name}」")
     project.status = snap.status
     project.progress = {**dict(snap.progress or {}), "logicAck": False, "logicAckAt": None,
@@ -816,7 +1030,7 @@ def restore_snapshot(
     from ..ontology.runtime import sync_artifact_to_object
     for artifact_id in restored_ids:
         restored_artifact = session.get(Artifact, artifact_id)
-        if restored_artifact:
+        if restored_artifact and restored_artifact.deleted_at is None:
             sync_artifact_to_object(session, artifact=restored_artifact,
                                     user_id=project.user_id, via_action=True)
     _log_activity(
@@ -838,6 +1052,7 @@ def duplicate_project(
     include_full_text: bool = Query(default=True, alias="includeFullText"),
     session: Session = Depends(get_session),
 ) -> Project:
+    guard_project_write(session, project_id)
     src = session.get(Project, project_id)
     if not src:
         raise HTTPException(404, "project not found")
@@ -867,7 +1082,7 @@ def duplicate_project(
     session.commit()
     session.refresh(dup)
     if include_full_text:
-        for a in session.exec(select(Artifact).where(Artifact.project_id == project_id)).all():
+        for a in session.exec(select(Artifact).where(Artifact.project_id == project_id, Artifact.deleted_at.is_(None))).all():
             session.add(
                 Artifact(
                     project_id=dup.id,
@@ -919,6 +1134,7 @@ def logic_ack(
             session.exec(select(Project).where(Project.id == project_id).with_for_update()).first()
         else:
             raise HTTPException(501, "Conditional approval is unavailable for this database")
+    guard_project_write(session, project_id)
     project = session.get(Project, project_id)
     if not project:
         raise HTTPException(404, "project not found")
@@ -1151,7 +1367,7 @@ def analytics_charts(
     project = session.get(Project, project_id)
     if not project:
         raise HTTPException(404, "project not found")
-    arts = list(session.exec(select(Artifact).where(Artifact.project_id == project_id)).all())
+    arts = list(session.exec(select(Artifact).where(Artifact.project_id == project_id, Artifact.deleted_at.is_(None))).all())
     manuscripts = [a for a in arts if a.type == "manuscript"]
 
     # 正文累计字数趋势（按产物创建日期）
@@ -1222,6 +1438,7 @@ def adopt_artifact(
     art = session.get(Artifact, artifact_id)
     if not art or art.project_id != project_id:
         raise HTTPException(404, "artifact not found")
+    guard_artifact_write(session, art)
     if body.expected_version is not None and body.expected_version != art.version:
         raise HTTPException(409, detail={"code": "version_conflict", "currentVersion": art.version,
                                          "message": "稿件版本已变化，请重新复核后采纳"})

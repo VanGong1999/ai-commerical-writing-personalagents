@@ -44,8 +44,8 @@ def _check_platform() -> None:
 
 
 def list_mounts(session: Session) -> list[dict]:
-    row = session.get(AppSetting, CONFIG_KEY)
-    return list((row.value_json if row else {}).get('mounts', []))
+    value = session.exec(select(AppSetting.value_json).where(AppSetting.key == CONFIG_KEY)).first()
+    return list((value or {}).get('mounts', []))
 
 
 def put_mount(session: Session, name: str, root: str, read_only: bool = True) -> dict:
@@ -280,3 +280,33 @@ def restore(session: Session, path: str, version_id: str, expected_hash: str) ->
     if not row or row.value_json.get('path') != path or row.value_json.get('root') != mount['root']:
         raise MountError('文件版本不存在', 'not_found')
     return write_text(session, path, row.value_json['content'], expected_hash)
+
+
+def discovery_metadata(session: Session, path: str) -> dict:
+    """Descriptor-checked candidate metadata; never decode a directory's files."""
+    mount,parts=_parse(session,path)
+    with _directory(mount['root'],parts[:-1] if parts else []) as parent:
+        root_info=os.fstat(parent)
+        info=os.stat(parts[-1],dir_fd=parent,follow_symlinks=False) if parts else root_info
+        if stat.S_ISDIR(info.st_mode):kind='dir'
+        elif (stat.S_ISREG(info.st_mode) and parts and Path(parts[-1]).suffix.lower() in TEXT_SUFFIXES and info.st_size<=MAX_BYTES):kind='file'
+        else:raise MountError('来源不是可发现的文本候选或目录','forbidden')
+        stamp=repr((mount,root_info.st_dev,root_info.st_ino,info.st_dev,info.st_ino,
+                    info.st_mtime_ns,info.st_ctime_ns,info.st_size))
+    return {'name':parts[-1] if parts else mount['name'],'path':path,'type':kind,
+            'sourceStamp':hashlib.sha256(stamp.encode()).hexdigest(),'textCandidate':kind=='file'}
+
+
+def discovery_ls(session: Session,path: str) -> list[dict]:
+    if path=='/files':return [discovery_metadata(session,'/files/'+m['name']) for m in list_mounts(session)]
+    mount,parts=_parse(session,path)
+    with _directory(mount['root'],parts) as directory:
+        names=os.listdir(directory)
+        if len(names)>2000:raise MountError('目录过大，请缩小路径','bad_path')
+        entries=[]
+        for name in sorted(names):
+            if not _visible(name):continue
+            info=os.stat(name,dir_fd=directory,follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode) or (stat.S_ISREG(info.st_mode) and Path(name).suffix.lower() in TEXT_SUFFIXES and info.st_size<=MAX_BYTES):
+                entries.append(discovery_metadata(session,path+'/'+name))
+        return entries

@@ -18,3 +18,5 @@ export * from "./rlScore.ts";
 export * from "./loop.ts";
 export * from "./toolExec.ts";
 // stageLock API 已并入 stages 导出
+
+export * from './toolPolicies.ts';

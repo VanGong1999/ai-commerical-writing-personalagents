@@ -1,3 +1,4 @@
+import { appendJobText } from "../../api/jobText";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button, Panel, toast } from "@xiezuomanju/ui";
 import { useState } from "react";
@@ -46,11 +47,7 @@ export function AnalyticsPanel({ projectId }: { projectId: string }) {
           favorites: data?.favorites ?? favorites,
         },
         onEvent: (ev) => {
-          const token =
-            (typeof ev.token === "string" && ev.token) ||
-            (typeof ev.text === "string" && ev.text) ||
-            "";
-          if (token) buf += token;
+          buf = appendJobText(buf, ev);
         },
       });
       if (!buf) {

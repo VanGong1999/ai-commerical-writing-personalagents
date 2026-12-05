@@ -13,7 +13,7 @@ import {
   validateRevise20,
   validateTopicFormula,
   validateUnitSitcomPlan,
-} from "./duanju-charlie";
+} from "./duanju-charlie.ts";
 
 function assert(cond: unknown, msg: string) {
   if (!cond) throw new Error(msg);

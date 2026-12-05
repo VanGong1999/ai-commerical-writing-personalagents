@@ -126,6 +126,7 @@ function RunRow({
   const st = runStatusOf(run.status);
   return (
     <div
+      data-run-id={run.runId}
       style={{
         border: "1px solid var(--line)",
         borderRadius: 10,
@@ -159,7 +160,7 @@ function RunRow({
         {(run.attempt ?? 0) > 1 ? <Badge tone="warn">第 {run.attempt} 次</Badge> : null}
       </button>
       <RunActions run={run} />
-      {expanded ? <RunTraceTimeline runId={run.runId} /> : null}
+      {expanded ? <RunTraceTimeline runId={run.runId} jobId={run.jobId} /> : null}
     </div>
   );
 }
@@ -172,6 +173,9 @@ export function RunningTasksPage() {
     refetchInterval: 3000,
   });
   const groups = data?.groups ?? [];
+  const instances = useQuery({queryKey:['instances','taskCenter'],queryFn:()=>api.listInstances({includeFinished:true}),refetchInterval:3000});
+  const groupedRuns = new Set(groups.flatMap(g=>g.runs.map(r=>r.runId)));
+  const standalone = (instances.data?.instances || []).filter(run=>!run.taskGroupId && !groupedRuns.has(run.runId));
   const activeGroups = groups.filter((g) => !GROUP_TERMINAL.has(g.status));
   const historyGroups = groups.filter((g) => GROUP_TERMINAL.has(g.status));
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({});
@@ -299,6 +303,14 @@ export function RunningTasksPage() {
             {historyGroups.map((g) => renderGroup(g, true))}
           </ul>
         )}
+      </Panel>
+      <Panel>
+        <h2>独立任务</h2>
+        {instances.isLoading?<div className="empty">加载独立任务…</div>:instances.isError?<div className="empty">独立任务加载失败，请稍后刷新。</div>:
+          standalone.length?<div style={{display:'flex',flexDirection:'column',gap:8}}>{standalone.map(item=><RunRow key={item.runId}
+            run={{runId:item.runId,agentId:item.agentId,projectId:item.projectId || undefined,status:item.status,label:item.label,
+              progressPct:item.progressPct,progressStage:item.progressStage,approvalState:'none',attempt:item.attempt,jobId:item.jobId}}
+            expanded={expandedRun===item.runId} onToggle={()=>toggleRun(item.runId)}/>)}</div>:<div className="empty">暂无独立任务</div>}
       </Panel>
     </div>
   );

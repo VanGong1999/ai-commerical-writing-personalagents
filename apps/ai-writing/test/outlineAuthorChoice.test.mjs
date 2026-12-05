@@ -375,3 +375,47 @@ test("a mixed save retains the conflict and skips the committed episode on retry
   assert.deepEqual(saved.conflicts, []);
   assert.deepEqual(outlineTextUpdates(saved.draft), []);
 });
+
+test("outline drafts survive reload with original versions and isolate projects", async () => {
+  const rows = new Map();
+  const storage = { getItem: key => rows.get(key) ?? null, setItem: (key, value) => rows.set(key, value), removeItem: key => rows.delete(key) };
+  const { persistOutlineDraft, restoreOutlineDraft } = await importOutlineModule();
+  const original = createOutlineTextDraft([outline(1, {}, { version: 7 })]);
+  const edited = {...original, text: original.text.replace('摘要', '编辑后的摘要')};
+  assert.equal(persistOutlineDraft(storage, 'project', edited), true);
+  assert.deepEqual(restoreOutlineDraft(storage, 'project'), edited);
+  assert.equal(restoreOutlineDraft(storage, 'another'), null);
+  assert.equal(restoreOutlineDraft(storage, 'project').rows[0].artifact.version, 7);
+  persistOutlineDraft(storage, 'project', null);
+  assert.equal(restoreOutlineDraft(storage, 'project'), null);
+});
+
+async function importOutlineModule() {
+  const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false,
+    server: { middlewareMode: true, ws: false, watch: null }, optimizeDeps: {noDiscovery: true}, esbuild: {jsx: 'automatic'} });
+  try { return await server.ssrLoadModule('/src/features/studio/deliverables.tsx'); }
+  finally { await server.close(); }
+}
+
+test('outline draft storage rejects corrupt and foreign baselines, and reports quota failure', async () => {
+  const {persistOutlineDraft, restoreOutlineDraft} = await importOutlineModule();
+  const original = createOutlineTextDraft([outline(1, {}, {version: 5})]);
+  const denied = {getItem: () => JSON.stringify(original), setItem: () => {throw new Error('quota');}, removeItem: () => {throw new Error('quota');}};
+  assert.equal(persistOutlineDraft(denied, 'project', original), false);
+  assert.equal(persistOutlineDraft(denied, 'project', null), false);
+  assert.equal(restoreOutlineDraft({...denied,getItem: () => '{broken'}, 'project'), null);
+  assert.equal(restoreOutlineDraft(denied, 'foreign'), null);
+  assert.equal(restoreOutlineDraft({...denied,getItem: () => JSON.stringify({text:'x',rows:[{artifact:{}}]})}, 'project'), null);
+});
+
+
+test('a delayed outline save preserves text written by another tab', async () => {
+  const {persistOutlineDraft, restoreOutlineDraft} = await importOutlineModule();
+  const values = new Map();
+  const storage = {getItem:key=>values.get(key)??null,setItem:(key,value)=>values.set(key,value),removeItem:key=>values.delete(key)};
+  const draft=createOutlineTextDraft([outline(1)]);
+  persistOutlineDraft(storage,'project',draft);
+  persistOutlineDraft(storage,'project',{...draft,text:'newer author draft'});
+  assert.equal(persistOutlineDraft(storage,'project',null,draft.text),false);
+  assert.equal(restoreOutlineDraft(storage,'project').text,'newer author draft');
+});

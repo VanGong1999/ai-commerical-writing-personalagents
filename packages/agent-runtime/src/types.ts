@@ -33,6 +33,8 @@ export type AgentTeam =
   | "其他";
 
 export type AgentDef = {
+  /** Optional request output ceiling for short-form roles; reserved and sent together. */
+  maxOutputTokens?: number;
   id: string;
   name: string;
   description: string;
@@ -72,6 +74,8 @@ export type Receipt = {
   handoff: string;
   inputHash?: string;
   doneContractHash?: string;
+  acceptance?: {version:number;hash:string;[key:string]:unknown};
+  apiAcceptance?: {version:number;hash:string;[key:string]:unknown};
   createdAt: string;
   /** sha256 短证：绑定 run/gates/artifacts，防弱声明 */
   attestation?: string;

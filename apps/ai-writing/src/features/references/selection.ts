@@ -1,20 +1,6 @@
-/** Browser offsets are UTF-16 code units; the API uses the same explicit convention. */
-export type ContextRef = {
-  id?: string;
-  kind: "artifact" | "kb_doc" | "report" | "draft" | "file";
-  sourceId: string;
-  projectId?: string;
-  version?: number;
-  start?: number;
-  end?: number;
-  quote?: string;
-  title?: string;
-  draftText?: string;
-  snapshotId?: string;
-  contentHash?: string;
-  contextBefore?: string;
-  contextAfter?: string;
-};
+import type { ContextRef } from "../../api/types/references.ts";
+export type { ContextRef } from "../../api/types/references.ts";
+
 
 function splitsSurrogate(text: string, pos: number): boolean {
   return pos > 0 && pos < text.length && /[\uD800-\uDBFF]/.test(text[pos - 1]) && /[\uDC00-\uDFFF]/.test(text[pos]);

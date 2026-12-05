@@ -591,18 +591,20 @@ async def test_explicit_parallel_fleet_routes_before_confirmation(monkeypatch, r
     monkeypatch.setattr(pa,'chat_completion',chat)
     monkeypatch.setattr(bot_runtime,'chat_completion',chat)
     monkeypatch.setattr(bot_registry,'seed_system_bots',lambda *args: [])
-    monkeypatch.setattr(bot_registry,'get_bot',lambda *args: None)
+    original_get_bot=bot_registry.get_bot
+    if runtime=='chief':monkeypatch.setattr(bot_registry,'get_bot',lambda s,identity: None if identity=='chief' else original_get_bot(s,identity))
     monkeypatch.setattr(pa,'_core_facts_block',lambda *args:'')
     monkeypatch.setattr(bot_runtime,'build_bot_system_prompt',lambda *args:('system',[]))
-    monkeypatch.setattr(pa,'_append_run_step',lambda *args,**kwargs:None)
     with Session(engine) as session:
-        conv=Conversation(project_id=pid,user_id='test')
+        conv=Conversation(project_id=pid,user_id=session.get(Project,pid).user_id)
         session.add(conv);session.commit()
         session.add(Message(conversation_id=conv.id,role='user',content=request));session.commit()
         if runtime=='chief':
             await pa._run_supervisor_impl(session,conv,emit)
         else:
-            await bot_runtime._run_bot_turn_impl(session,conv,Bot(id='chief',name='总编',trust_level=1),emit,skip_inbox=True)
+            bot=Bot(id='chief',name='总编',trust_level=1,is_system=True)
+            session.add(bot);session.commit()
+            await bot_runtime._run_bot_turn_impl(session,conv,bot,emit,skip_inbox=True)
         confirm=next(data for name,data in events if name=='confirm')
         assert confirm['tool']=='create_fleet'
         assert confirm['args']['mode']=='union'
@@ -633,7 +635,7 @@ async def test_direct_taskgroup_dispatch_honors_explicit_fleet_request(dependent
     from app.routers import personal_agent as pa
     pid = _project_id()
     with Session(engine) as session:
-        conv = Conversation(project_id=pid, user_id='test')
+        conv = Conversation(project_id=pid, user_id=session.get(Project,pid).user_id)
         session.add(conv); session.commit()
         session.add(Message(conversation_id=conv.id, role='user',
                             content='当前项目用协作编组并行，任务互不依赖，不要另建守护任务组'))

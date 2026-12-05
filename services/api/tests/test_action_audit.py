@@ -9,7 +9,7 @@ from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine, select
 
 from app import action_audit
-from app.models import ActivityLog, AgentRun, Bot, Conversation, Job
+from app.models import ActivityLog, AgentRun, Bot, Conversation, Job, Project
 from app.routers.personal_agent import _TOOL_INDEX, _audit_safe, _execute_supervisor_tool
 
 engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
@@ -17,7 +17,9 @@ SQLModel.metadata.create_all(engine)
 
 
 def _conv(s: Session) -> Conversation:
-    conv = Conversation(source="web", user_id="u", title="t")
+    actor=Bot(owner_user_id="u",name="审计执行同事",trust_level=2)
+    s.add(actor)
+    conv = Conversation(source="web", user_id="u", title="t",bot_id=actor.id)
     s.add(conv)
     s.commit()
     s.refresh(conv)
@@ -25,6 +27,8 @@ def _conv(s: Session) -> Conversation:
 
 
 def _run(s: Session, status="running") -> AgentRun:
+    if not s.get(Project,'p1'):
+        s.add(Project(id='p1',user_id='u',title='审计作品',format='manju',stage='S0_SETUP'))
     r = AgentRun(agent_id="prose.episode_body", project_id="p1", status=status)
     s.add(r)
     s.commit()

@@ -1,0 +1,22 @@
+import type { BackupsApi } from './backups.ts';
+import type { AutomationApi } from "./automation.ts";
+import type { BotsApi } from "./bots.ts";
+import type { ConversationsApi } from "./conversations.ts";
+import type { CrawlerApi } from "./crawler.ts";
+import type { EvaluationApi } from "./evaluation.ts";
+import type { ExecutionApi } from "./execution.ts";
+import type { FilesApi } from "./files.ts";
+import type { FleetApi } from "./fleet.ts";
+import type { JobsApi } from "./jobs.ts";
+import type { KnowledgeApi } from "./knowledge.ts";
+import type { ManuscriptsApi } from "./manuscripts.ts";
+import type { MemoryApi } from "./memory.ts";
+import type { OntologyApi } from "./ontology.ts";
+import type { ProjectsApi } from "./projects.ts";
+import type { ReferencesApi } from "./references.ts";
+import type { SettingsApi } from "./settings.ts";
+import type { SystemApi } from "./system.ts";
+import type { TasksApi } from "./tasks.ts";
+import type { WorkbenchApi } from "./workbench.ts";
+
+export type ApiClient = BackupsApi & AutomationApi & BotsApi & ConversationsApi & CrawlerApi & EvaluationApi & ExecutionApi & FilesApi & FleetApi & JobsApi & KnowledgeApi & ManuscriptsApi & MemoryApi & OntologyApi & ProjectsApi & ReferencesApi & SettingsApi & SystemApi & TasksApi & WorkbenchApi;

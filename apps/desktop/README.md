@@ -14,7 +14,7 @@
 
 ## 前置
 
-- Node ≥ 20、pnpm
+- Node ≥ 22.6、pnpm
 - Rust（`rustup`）
 - macOS：Xcode CLT；Windows：WebView2
 

@@ -1,3 +1,4 @@
+import { appendJobText, isJobReplayReset } from "../../api/jobText";
 import {
   SIX_ELEMENT_KEYS,
   SIX_ELEMENT_LABELS,
@@ -209,13 +210,18 @@ export function SwapWorkspace({
             .map((it) => ({ docId: it.doc_id, title: it.title, score: it.score })),
         },
         onEvent: (ev) => {
+          if (isJobReplayReset(ev)) {
+            setStreamText(previous => appendJobText(previous, ev));
+            setError(null);
+            return;
+          }
           const token =
             (typeof ev.token === "string" && ev.token) ||
             (typeof ev.text === "string" && ev.text) ||
             (typeof ev.message === "string" && ev.type !== "status" && ev.type !== "done"
               ? ev.message
               : "");
-          if (token) setStreamText((t) => t + token);
+          if (token) setStreamText(t => appendJobText(t, ev, {includeMessage:true}));
           if (ev.type === "done" || ev.status === "succeeded") {
             setStreamText((t) =>
               t ||

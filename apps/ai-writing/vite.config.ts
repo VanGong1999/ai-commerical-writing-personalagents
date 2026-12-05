@@ -1,7 +1,7 @@
 import react from "@vitejs/plugin-react";
 import { fileURLToPath, URL } from "node:url";
 import { defineConfig, loadEnv } from "vite";
-import { localUiGuard } from "../../scripts/local-ui-guard.mjs";
+import { localUiGuard } from "../../scripts/dev/local-ui-guard.mjs";
 
 const localToken = process.env.LOCAL_API_TOKEN || loadEnv("development", fileURLToPath(new URL("../..", import.meta.url)), "LOCAL_API_").LOCAL_API_TOKEN;
 

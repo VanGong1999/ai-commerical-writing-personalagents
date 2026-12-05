@@ -383,7 +383,7 @@ export function LocalContentManager() {
         actions={
           <Button size="sm" variant="ghost" onClick={exportBackup} disabled={!items.length}>
             <Download size={14} />
-            备份
+            导出浏览器本地内容
           </Button>
         }
       >

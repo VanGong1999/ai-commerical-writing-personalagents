@@ -147,3 +147,32 @@ def test_fork_uses_separate_engine_and_keeps_parent_alive():
                 child.kill()
                 child.join(5)
             receiver.close()
+
+
+def test_gate_identity_reports_actual_loaded_process_and_shared_sources():
+    with GateBridge() as engine:
+        identity=engine.call('__acceptance__')
+        assert identity['version']==1 and len(identity['sharedHash'])==64 and len(identity['sourceHash'])==64
+        assert identity['runtime']['node'] and identity==engine.call('__acceptance__')
+        assert engine.call('checkLogicAck',False)['result']=='fail'
+
+
+def test_equal_size_equal_mtime_rule_change_restarts_the_loaded_engine(tmp_path):
+    import os
+    script=tmp_path/'same-size.mjs'
+    text="import{createInterface}from'node:readline';for await(const l of createInterface({input:process.stdin})){const r=JSON.parse(l);process.stdout.write(JSON.stringify({version:1,id:r.id,ok:true,result:1})+'\\n');}"
+    script.write_text(text);original=script.stat()
+    with GateBridge(entry=script) as engine:
+        assert engine.call('test')==1;pid=engine.pid
+        script.write_text(text.replace('result:1','result:2'));os.utime(script,ns=(original.st_atime_ns,original.st_mtime_ns))
+        assert script.stat().st_size==original.st_size
+        assert engine.call('test')==2 and engine.pid!=pid
+
+
+def test_revalidation_policy_uses_the_actual_native_agent_definition():
+    with GateBridge() as engine:
+        policy=engine.call('__revalidation_policy__','topic.logline_title')
+        assert policy['id']=='topic.logline_title' and policy['eligible']
+        assert len(policy['definitionHash'])==64
+        assert not engine.call('__revalidation_policy__','qc.bible_guard')['eligible']
+        assert not engine.call('__revalidation_policy__','missing')['eligible']

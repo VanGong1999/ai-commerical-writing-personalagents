@@ -6,7 +6,7 @@ import json
 import logging
 from uuid import NAMESPACE_URL, UUID, uuid5
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi.responses import StreamingResponse
 from sqlmodel import Session, select
 from sqlalchemy import bindparam, update
@@ -16,9 +16,12 @@ from sqlalchemy.exc import IntegrityError
 from fastapi import Query
 from ..knowledge_colleague import owned_project, resolve_agent, run_role, validate_knowledge_input
 from ..db import get_session
-from typing import Any, Literal
+from ..project_lifecycle import guard_project_write
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from ..branch_retry import BranchRetry, branch_context, public_context
+from ..run_artifact_reuse import bind_reuse_versions
 
 from ..llm_service import resolve_default_model
 from ..usage_attribution import DIGEST_EVENT_PREFIX, increment_project_tokens
@@ -121,6 +124,7 @@ def _ensure_budget(session: Session, project_id: str | None) -> None:
     """Token 硬预算熔断：达到预算即拒绝入队，不做假按钮。"""
     if not project_id:
         return
+    guard_project_write(session, project_id)
     project = session.get(Project, project_id)
     if not project or not project.budget_tokens:
         return
@@ -168,15 +172,36 @@ def create_job(
         ).first()
         if existing:
             return existing
+    if body.type in {"agent.run", "agent.batch"}:
+        job_input = body.payload.get("input", {})
+        if not isinstance(job_input, dict):
+            raise HTTPException(422, "agent job input must be an object")
+        body.payload = {**body.payload, "input": bind_reuse_versions(session, body.project_id, job_input)}
+    payload = dict(body.payload)
+    payload.pop('workerExecutionId', None)
+    if body.type in {'kb.ingest','kb.analyze','kb.report'}:
+        from ..kb_access import require_document
+        from ..kb_admission import source_pin
+        identity = payload.get('docId')
+        if not isinstance(identity, str) or not identity.strip() or len(identity) > 200:
+            raise HTTPException(422, 'docId 必须是有效的文档 ID 字符串')
+        doc = require_document(session, identity, _demo_user())
+        payload.pop('sourceCheckpoint', None)
+        payload.pop('sourceByteAdmission', None)
+        payload.pop('kbExecutionId', None)
+        payload['sourceAdmission'] = source_pin(doc)
     job = Job(
         type=body.type,
-        payload=body.payload,
+        payload=payload,
         project_id=body.project_id,
         user_id=_demo_user(),
         priority=body.priority,
         idempotency_key=body.idempotency_key,
         status="queued",
     )
+    if body.type == 'kb.reindex_all':
+        from ..kb_bulk import snapshot_sources
+        snapshot_sources(session, job)
     session.add(job)
     session.commit()
     session.refresh(job)
@@ -334,11 +359,23 @@ def get_job(job_id: str, session: Session = Depends(get_session)) -> Job:
 @router.post("/jobs/{job_id}/cancel", response_model=JobOut)
 def cancel_job(job_id: str, session: Session = Depends(get_session)) -> Job:
     job = session.get(Job, job_id)
-    if not job:
+    if not job or job.user_id != _demo_user():
         raise HTTPException(404, "job not found")
-    job.status = "cancelled"
-    job.finished_at = utcnow()
-    session.add(job)
+    if job.project_id:
+        owned_project(session, job.project_id, _demo_user())
+    if job.status == 'cancelled':
+        return job
+    if job.status not in {'queued', 'running'}:
+        raise HTTPException(409, '任务已经结束，不能改写为取消')
+    changed = session.execute(update(Job).where(Job.id == job_id, Job.user_id == _demo_user(),
+        Job.status.in_(['queued','running'])).values(status='cancelled', finished_at=utcnow())
+        .execution_options(synchronize_session=False))
+    if changed.rowcount != 1:
+        session.rollback()
+        raise HTTPException(409, '任务状态已变化，请刷新')
+    session.refresh(job)
+    from ..job_worker_lease import restore_source_after_stopped_job
+    restore_source_after_stopped_job(session, job)
     session.commit()
     session.refresh(job)
     request_cancel(job_id)
@@ -356,7 +393,15 @@ class EditorialRevision(BaseModel):
 
 
 class RetryRequest(BaseModel):
-    editorialRevision: EditorialRevision
+    model_config = ConfigDict(extra="forbid")
+    editorialRevision: EditorialRevision | None = None
+    branchRetry: BranchRetry | None = None
+
+    @model_validator(mode="after")
+    def one_operation(self):
+        if (self.editorialRevision is None) == (self.branchRetry is None):
+            raise ValueError("select one retry operation")
+        return self
 
 
 # ECMAScript String.trim whitespace for scan input and Number(string) coercion.
@@ -498,13 +543,59 @@ def retry_context(job_id: str, session: Session = Depends(get_session)):
 @router.post("/jobs/{job_id}/retry", response_model=JobOut)
 def retry_job(job_id: str, session: Session = Depends(get_session), body: RetryRequest | None = None) -> Job:
     revision = body.editorialRevision if body else None
-    if revision and session.get_bind().dialect.name == "sqlite":
+    branch = body.branchRetry if body else None
+    if (revision or branch) and session.get_bind().dialect.name == "sqlite":
         connection = session.connection()
         if not connection.connection.driver_connection.in_transaction:
             connection.exec_driver_sql("BEGIN IMMEDIATE")
     job = session.get(Job, job_id)
     if not job:
         raise HTTPException(404, "job not found")
+    if job.type == 'kb.reindex_all':
+        if job.user_id != _demo_user():raise HTTPException(404, 'job not found')
+        from ..kb_bulk import ensure_snapshot
+        from ..kb_work_scope import KbSourceRevoked
+        if (job.payload or {}).get('sourceSnapshotVersion') != 1:
+            raise HTTPException(409, '旧重建任务缺少来源清单，请重新更新知识搜索')
+        try:ensure_snapshot(session, job)
+        except KbSourceRevoked as exc:raise HTTPException(409, str(exc)) from exc
+    if job.type in {'kb.ingest','kb.analyze','kb.report'}:
+        if job.user_id != _demo_user():
+            raise HTTPException(404, 'job not found')
+        from ..kb_admission import validate_source_admission
+        from ..kb_work_scope import KbSourceRevoked
+        from ..models import KnowledgeDoc
+        try:
+            validate_source_admission(session, session.get(KnowledgeDoc, (job.payload or {}).get('docId')), job)
+        except KbSourceRevoked as exc:
+            raise HTTPException(409, {'code':'kb_source_changed','message':str(exc)}) from exc
+    guard_project_write(session, job.project_id)
+    branch_plan = None
+    if branch:
+        if job.user_id != _demo_user():
+            raise HTTPException(404, "job not found")
+        owned_project(session, job.project_id, _demo_user())
+        branch_request = branch.model_dump(mode="json")
+        if not branch_request.get('retainedArtifactVersions'):
+            branch_request.pop('retainedArtifactVersions', None)
+        branch_admission_id = f"branch-retry:{job.id}:{branch.requestId}"
+        prior = session.get(RunStep, branch_admission_id)
+        if prior:
+            if prior.actor != "user" or prior.kind != "branch_retry" or prior.run_id != job.result_ref or prior.payload.get("request") != branch_request:
+                raise HTTPException(409, "此分支重试请求已用于其他内容")
+            if job.status == "queued":
+                clear_cancel(job.id)
+                clear_interrupt(job.result_ref)
+                enqueue_job(job.id, {"type": job.type, "payload": job.payload})
+            return job
+        branch_state = branch_context(session, job)
+        branch_plan = next((b for b in branch_state["branches"] if b["branchId"] == branch.branchId), None)
+        continuing = bool(branch.retainedArtifactVersions)
+        eligible = branch_plan and (branch_plan.get("resumeEligible") and
+            branch.retainedArtifactVersions == branch_plan.get("retainedArtifactVersions") if continuing else branch_plan["eligible"])
+        if (not eligible or branch_state["expectedLeaseVersion"] != branch.expectedLeaseVersion
+                or branch_plan["sourceChildRunId"] != branch.sourceChildRunId or branch_plan["expectedOutcomeId"] != branch.expectedOutcomeId):
+            raise HTTPException(409, (branch_plan or {}).get("reason") or "分支状态已变化，请刷新后重试")
     if revision:
         if job.user_id != _demo_user():
             raise HTTPException(404, "job not found")
@@ -524,7 +615,7 @@ def retry_job(job_id: str, session: Session = Depends(get_session), body: RetryR
         if (not revision.selectedQuote.strip() or revision.selectedQuote not in context["sourceText"]
                 or not revision.instructions.strip()):
             raise HTTPException(422, "请选中草稿中的原文并填写修改意见")
-    elif context["requiresRevision"]:
+    elif not branch and context["requiresRevision"]:
         if not context["eligible"]:
             raise HTTPException(409, context["reason"])
         raise HTTPException(409, "字数修复已停止。请在运行任务页 /runs 打开原任务，选中草稿并提交修改意见。")
@@ -532,6 +623,10 @@ def retry_job(job_id: str, session: Session = Depends(get_session), body: RetryR
         raise HTTPException(409, "仅失败或取消的任务可重试；暂停任务请使用恢复")
     run_id = None
     payload = dict(job.payload or {})
+    if branch:
+        payload["branchRetryAdmissionId"] = branch_admission_id
+    elif revision:
+        payload.pop("branchRetryAdmissionId", None)
     # Do not dirty ORM rows before these guarded updates: autoflush could erase
     # a newer worker's lease before the compare-and-swap has checked it.
     with session.no_autoflush:
@@ -589,6 +684,11 @@ def retry_job(job_id: str, session: Session = Depends(get_session), body: RetryR
                             seq=next_step_seq(session, run.conversation_id), actor="user", kind="editorial_revision",
                             payload={"jobId": job_id, "sourceCallId": revision.sourceCallId, "steerRevision": ev.id,
                                      "request": request_data}))
+    if branch:
+        cid = run.conversation_id or project_replay_conversation_id(run.project_id, run.id)
+        session.add(RunStep(id=branch_admission_id, conversation_id=cid, run_id=run.id,
+            seq=next_step_seq(session, cid), actor="user", kind="branch_retry",
+            payload={**branch_plan, "jobId":job.id,"request":branch_request}))
     session.add(
         ActivityLog(
             actor="user",
@@ -608,58 +708,124 @@ def retry_job(job_id: str, session: Session = Depends(get_session), body: RetryR
     return job
 
 
+@router.get("/jobs/{job_id}/branch-retry-context")
+def get_branch_retry_context(job_id: str, session: Session = Depends(get_session)):
+    job = session.get(Job, job_id)
+    if not job or job.user_id != _demo_user():
+        raise HTTPException(404, "job not found")
+    owned_project(session, job.project_id, _demo_user())
+    return public_context(branch_context(session, job))
+
+
 @router.get("/jobs/{job_id}/events")
-async def job_events(job_id: str, session: Session = Depends(get_session)) -> StreamingResponse:
+async def job_events(job_id: str, session: Session = Depends(get_session),
+                     after_id: str | None = Query(None),
+                     last_event_id: str | None = Header(None, alias="Last-Event-ID")) -> StreamingResponse:
+    import re
+    # EventSource updates its header on every reconnect, while the URL stays fixed.
+    cursor = last_event_id or after_id or "0-0"
+    if not re.fullmatch(r"(?:[0-9]+-[0-9]+|memory:[a-f0-9]+:[0-9]+|step:[0-9]+:[A-Za-z0-9_-]+|step:start)", cursor) or len(cursor) > 200:
+        raise HTTPException(422, "invalid job event cursor")
     job = session.get(Job, job_id)
     if not job:
         raise HTTPException(404, "job not found")
 
-    async def gen():
-        yield f"data: {json.dumps({'type': 'status', 'status': job.status, 'jobId': job_id}, ensure_ascii=False)}\n\n"
-        if job.status in _TERMINAL:
-            yield f"data: {json.dumps({'type': 'done', 'status': job.status}, ensure_ascii=False)}\n\n"
-            return
+    def frame(event, sid=None):
+        return (f"id: {sid}\n" if sid else "") + f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
-        loop = asyncio.get_running_loop()
-        poller = poll_job_events(job_id)
-        idle = 0
+    def durable_steps(after):
+        run_id = job.result_ref or (job.payload or {}).get("runId")
+        if not run_id:
+            return []
+        query = select(RunStep).where(RunStep.run_id == run_id)
+        if after.startswith("step:") and after != "step:start":
+            _, seq, step_id = after.split(":", 2)
+            query = query.where((RunStep.seq > int(seq)) | ((RunStep.seq == int(seq)) & (RunStep.id > step_id)))
+        return session.exec(query.order_by(RunStep.seq, RunStep.id)).all()
+
+    def step_frame(step):
+        event = {'type':'step', 'id':step.id, 'seq':step.seq, 'kind':step.kind,
+                 'runId':step.run_id, 'payload':step.payload, 'replayed':True}
+        if isinstance(step.payload.get("text"), str):
+            event["text"] = step.payload["text"]
+        return frame(event, f"step:{step.seq}:{step.id}")
+
+    async def durable_stream(after):
+        # Once switched, remain in the durable ID domain. A reconnect continues
+        # this snapshot/tail rather than mixing in an incomplete queue suffix.
+        position = after if after.startswith("step:") else "step:start"
         while True:
-            if is_cancelled(job_id):
-                yield f"data: {json.dumps({'type': 'status', 'status': 'cancelled'}, ensure_ascii=False)}\n\n"
-                yield 'data: {"type":"done","status":"cancelled"}\n\n'
+            session.expire_all()
+            for step in durable_steps(position):
+                yield step_frame(step)
+                position = f"step:{step.seq}:{step.id}"
+            session.expire_all()
+            fresh = session.get(Job, job_id)
+            if fresh and fresh.status in _TERMINAL:
+                if fresh.error:
+                    yield frame({'type':'error', 'message':fresh.error})
+                yield frame({'type':'done', 'status':fresh.status}, position)
                 return
+            yield ': keepalive\n\n'
+            await asyncio.sleep(0.5)
 
-            _sid, event = await loop.run_in_executor(None, lambda: next(poller))
-            if event.get("type") == "ping":
-                idle += 1
-                session.expire_all()
-                fresh = session.get(Job, job_id)
-                if fresh and fresh.status in _TERMINAL:
-                    yield f"data: {json.dumps({'type': 'status', 'status': fresh.status}, ensure_ascii=False)}\n\n"
-                    if fresh.error:
-                        yield f"data: {json.dumps({'type': 'error', 'message': fresh.error}, ensure_ascii=False)}\n\n"
-                    yield f"data: {json.dumps({'type': 'done', 'status': fresh.status}, ensure_ascii=False)}\n\n"
+    async def gen():
+        # Never send a terminal status before replay: existing clients close on it.
+        if job.status not in _TERMINAL and not cursor.startswith("step:"):
+            yield frame({'type': 'status', 'status': job.status, 'jobId': job_id})
+        if cursor.startswith("step:"):
+            async for item in durable_stream(cursor):
+                yield item
+            return
+        loop = asyncio.get_running_loop()
+        poller = poll_job_events(job_id, cursor)
+        idle = 0
+        replayed = False
+        latest_cursor = None
+        try:
+            while True:
+                sid, event = await loop.run_in_executor(None, lambda: next(poller))
+                if event.get("type") == "ping":
+                    idle += 1
+                    session.expire_all()
+                    fresh = session.get(Job, job_id)
+                    # Historical terminal markers belong to earlier attempts;
+                    # only the persisted current state settles this subscription.
+                    status = fresh.status if fresh else None
+                    if status in _TERMINAL:
+                        if not replayed and cursor == "0-0" and fresh and fresh.status in _TERMINAL:
+                            async for item in durable_stream("step:start"):
+                                yield item
+                            return
+                        if fresh and fresh.error:
+                            yield frame({'type':'error', 'message':fresh.error})
+                        yield frame({'type':'done', 'status':status}, latest_cursor)
+                        return
+                    if idle % 8 == 0:
+                        yield ': keepalive\n\n'
+                    continue
+                idle = 0
+                if event.get("type") == "replay_gap":
+                    yield frame({**event, 'reset':True, 'source':'durable_steps',
+                        'message':'临时事件记录不完整；以下持久化执行步骤替换先前的临时回放。'}, "step:start")
+                    async for item in durable_stream("step:start"):
+                        yield item
                     return
-                if idle % 8 == 0:
-                    yield f"data: {json.dumps({'type': 'ping'}, ensure_ascii=False)}\n\n"
-                continue
+                replayed = True
+                latest_cursor = sid
+                # Defer terminal markers until all retained events have drained.
+                if event.get('type') == 'done' or event.get('status') in _TERMINAL:
+                    continue
+                yield frame(event, sid)
+        finally:
+            try:
+                poller.close()
+            except ValueError:
+                # Disconnect can race the bounded blocking XREAD in its thread.
+                pass
 
-            idle = 0
-            yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
-            if event.get("type") == "done" or event.get("status") in _TERMINAL:
-                if event.get("type") != "done":
-                    yield f"data: {json.dumps({'type': 'done', 'status': event.get('status')}, ensure_ascii=False)}\n\n"
-                return
-
-    return StreamingResponse(
-        gen(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
-    )
+    return StreamingResponse(gen(), media_type="text/event-stream", headers={
+        "Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"})
 
 
 @router.get("/runs/{run_id}/knowledge-role")
@@ -886,7 +1052,10 @@ def knowledge_search(run_id: str, job_id: str, q: str = Query(min_length=1, max_
         pos = text.find(q)
         if pos >= 0:
             start = max(0, pos - 80)
-            hits.append(dict(docId=identity, title=doc.title, offset=start, snippet=text[start:pos+len(q)+120]))
+            content_hash=hashlib.sha256(text.encode('utf-8')).hexdigest()
+            hits.append(dict(docId=identity, title=doc.title, offset=start, snippet=text[start:pos+len(q)+120],
+                             contentHash=content_hash,offsetUnit='unicode_codepoint',
+                             readHint={'docId':identity,'offset':start,'expectedHash':content_hash,'limit':2400}))
         if len(hits) >= limit:
             break
     return {"hits": hits}
@@ -895,8 +1064,12 @@ def knowledge_search(run_id: str, job_id: str, q: str = Query(min_length=1, max_
 @router.get("/runs/{run_id}/knowledge-doc/{doc_id}")
 def knowledge_page(run_id: str, doc_id: str, job_id: str, offset: int = Query(0, ge=0),
                    limit: int = Query(2400, ge=1, le=12000), session: Session = Depends(get_session), owner: str = Depends(_demo_user),
-                   version: str = Query(..., min_length=1, max_length=128)):
-    from .kb import get_doc_text, doc_text_page
+                   version: str = Query(..., min_length=1, max_length=128),
+                   query: str | None = Query(None, min_length=1, max_length=500),
+                   expected_hash: str | None = Query(None, min_length=64, max_length=64),
+                   max_bytes: int = Query(8192, ge=1024, le=8192)):
+    from .kb import _doc_text, doc_text_page
+    from ..kb_access import require_document
     from ..models import KnowledgeDoc
     sources = {}
     role = run_role(session, run_id, job_id, owner, selected_sources=sources)
@@ -904,9 +1077,10 @@ def knowledge_page(run_id: str, doc_id: str, job_id: str, offset: int = Query(0,
         raise HTTPException(409, "本次知识岗位授权版本已变更")
     if doc_id not in role["documentIds"]:
         raise HTTPException(403, "文档不在本次授权范围")
-    if doc_id in sources:
-        return doc_text_page(session.get(KnowledgeDoc, doc_id), sources[doc_id][0], offset, limit)
-    return get_doc_text(doc_id, offset, limit, session)
+    doc = require_document(session, doc_id, owner)
+    text = sources[doc_id][0] if doc_id in sources else _doc_text(doc)
+    return doc_text_page(doc, text, offset, limit,
+                         query=query,expected_hash=expected_hash,max_bytes=max_bytes)
 
 
 @router.post("/runs", response_model=AgentRunOut)
@@ -915,6 +1089,8 @@ def create_run(
     session: Session = Depends(get_session),
 ) -> AgentRunOut:
     role = resolve_agent(session, body.agent_id, body.project_id, _demo_user())
+    guard_project_write(session, body.project_id)
+    body.input_json = bind_reuse_versions(session, body.project_id, body.input_json)
     validate_knowledge_input(role, body.input_json)
     body.agent_id = role["id"]
     _ensure_budget(session, body.project_id)
@@ -1037,6 +1213,14 @@ def _child_admission_id(root_id, child_id):
 
 def _child_terminal_id(root_id, child_id):
     return str(uuid5(NAMESPACE_URL, json.dumps(["child_run_end", root_id, child_id])))
+
+
+def _check_child_binding(existing, incoming):
+    defaults = {"required": True}
+    fields = ("agent_id", "spawning_run_id", "inputHash", "task", "branchId", "delegationId",
+              "inputIndex", "attempt", "required", "parentSteerRevision", "sourceCallId", "retryAdmissionId", "retryOfChildRunId")
+    if any(existing.get(key, defaults.get(key)) != incoming.get(key, defaults.get(key)) for key in fields):
+        raise HTTPException(409, "子运行身份与执行输入已绑定")
 
 
 def _child_actor(session, root_id, parent_id, child_id):
@@ -1203,20 +1387,8 @@ def _may_change_bible(name, args, project_id, workdir):
 
 # Native names eligible for recoverReadonlyRound (toolCatalog.js risk === "read").
 # Only used to recognize a repeated ledger call when checking this pack's currency.
-_NATIVE_REPLAY_READS = frozenset({
-    "ab_pingpong_detect", "artifact_list", "beat20_scaffold", "bible_read", "checklist_open",
-    "clip_candidate_extract", "cool_stack_score", "decay_detect", "diff_artifacts", "done_check",
-    "duration_risk_flag", "exchange_chain_step", "finger_simplify", "format_scene_header",
-    "fs_find", "fs_grep", "fs_ls", "fs_read", "gate_run", "hook_100word_check", "info_asymmetry_tag",
-    "kb_read", "kb_search", "lapi_checklist", "line_split_attitude_info_subtext", "location_merge_suggest",
-    "memory_get", "memory_grep", "memory_list", "memory_search", "midpoint_locator", "ner_realworld",
-    "one_plus_one_suggest", "ontology_query", "option_enumerate", "outline_table", "payoff_ledger",
-    "paywall_slots", "project_get", "prompt_4part_build", "prompt_render", "prompt_validate_lock",
-    "regex_redline", "same_loc_task_change_check", "scan_banned_phrases", "scan_hook_present", "scan_length",
-    "scene_triple_validate", "similarity_heuristic", "speak_aloud_hint", "speak_aloud_lint",
-    "spec_pitch_validate", "suspense_budget_check", "trope_coverage", "voice_diversity_score",
-    "want_how_concretize", "web_search", "witness_suggest",
-})
+from ..tool_policies import native_read_tool_names
+_NATIVE_REPLAY_READS = native_read_tool_names()
 
 
 def _bible_superseded(steps, origin_call_id, project_id, workdir):
@@ -1395,7 +1567,7 @@ def append_run_step(
             raise HTTPException(403, "运行会话或所属项目不匹配")
     commission_id = body.payload.get("editorialAdmissionId")
     dispatch_id = None
-    if body.kind == "editorial_revision":
+    if body.kind in {"editorial_revision", "branch_retry"}:
         raise HTTPException(403, "修订只能由作者提交")
     if commission_id is not None:
         admission = session.get(RunStep, commission_id) if isinstance(commission_id, str) else None
@@ -1422,6 +1594,23 @@ def append_run_step(
     actor = actor_id if run.knowledge_role_version or body.actor == actor_id else f"agent:{actor_id}"
     if body.actor and body.actor not in {actor_id, f"agent:{actor_id}"}:
         raise HTTPException(403, "步骤执行同事与任务不匹配")
+    nested_receipt_id = None
+    if "nestedTerminalResult" in body.payload:
+        result = body.payload["nestedTerminalResult"]
+        binding = session.get(RunStep, _child_admission_id(run.id, child)) if isinstance(child, str) else None
+        digest = binding.payload.get("inputHash") if binding else None
+        if (body.kind != "receipt" or not child or not parent or not isinstance(result, dict)
+                or result.get("runId") != child or result.get("status") != body.payload.get("status")
+                or result.get("status") not in {"succeeded", "failed", "cancelled"}
+                or not isinstance(digest, str) or len(digest) != 64
+                or not isinstance(result.get("receipt"), dict) or result["receipt"].get("inputHash") != digest[:24]):
+            raise HTTPException(403, "子运行恢复收据与已派发输入不匹配")
+        nested_receipt_id = str(uuid5(NAMESPACE_URL, json.dumps(["child_receipt", run.id, child])))
+        existing = session.get(RunStep, nested_receipt_id)
+        if existing:
+            if existing.payload != body.payload:
+                raise HTTPException(409, "子运行恢复收据已经确认")
+            return {"ok": True, "id": existing.id, "seq": existing.seq, "conversationId": existing.conversation_id}
     if "bibleWriteProof" in body.payload:
         raise HTTPException(403, "write proof is server-issued")
     bible_write_id = None
@@ -1430,8 +1619,29 @@ def append_run_step(
     admission_id = None
     if body.kind == "subagent" and body.payload.get("phase") == "admitted":
         from ..agent_colleagues import is_agent_colleague_id
+        if "inputHash" in body.payload:
+            digest = body.payload["inputHash"]
+            if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+                raise HTTPException(422, "子运行输入绑定必须是 SHA-256 摘要")
         spawned = body.payload.get("spawned_run_id")
         spawner = child or run.id
+        retry_id = body.payload.get("retryAdmissionId")
+        if retry_id:
+            authorized = session.get(RunStep, retry_id) if isinstance(retry_id, str) else None
+            if (not authorized or authorized.actor != "user" or authorized.kind != "branch_retry" or authorized.run_id != run.id
+                    or job.payload.get("branchRetryAdmissionId") != retry_id or spawner != run.id
+                    or authorized.payload.get("branchId") != body.payload.get("branchId")
+                    or authorized.payload.get("sourceChildRunId") != body.payload.get("retryOfChildRunId")
+                    or authorized.payload.get("sourceCallId") != body.payload.get("sourceCallId")
+                    or (authorized.payload.get("parentSteerRevision") or None) != (run.input_json.get("steerRevision") or None)
+                    or not session.execute(update(AgentRun).where(AgentRun.id == run.id, AgentRun.status == "running",
+                        AgentRun.lease_version == body.payload.get("controlLeaseVersion"), AgentRun.lease_until > utcnow())
+                        .values(status="running").execution_options(synchronize_session=False)).rowcount):
+                raise HTTPException(409, "分支重试授权或执行租约已变化")
+            prior_dispatch = session.exec(select(RunStep).where(RunStep.run_id == run.id, RunStep.kind == "subagent",
+                RunStep.payload["phase"].as_string() == "admitted", RunStep.payload["retryAdmissionId"].as_string() == retry_id)).first()
+            if prior_dispatch and prior_dispatch.payload.get("spawned_run_id") != spawned:
+                raise HTTPException(409, "本次分支重试已经派发")
         if (not is_agent_colleague_id(actor_id) or not is_agent_colleague_id(body.payload.get("agent_id")) or
                 body.payload.get("spawning_run_id") != spawner or not isinstance(spawned, str) or
                 not spawned.startswith(f"nested_{spawner}_") or not spawned.endswith("_run")):
@@ -1439,8 +1649,7 @@ def append_run_step(
         admission_id = _child_admission_id(run.id, spawned)
         existing = session.get(RunStep, admission_id)
         if existing:
-            if existing.payload.get("agent_id") != body.payload["agent_id"]:
-                raise HTTPException(409, "子运行执行身份已绑定")
+            _check_child_binding(existing.payload, body.payload)
             return {"ok": True, "id": existing.id, "seq": existing.seq, "conversationId": conversation_id}
     if body.kind == "subagent" and body.payload.get("status") in {"succeeded", "failed", "cancelled"}:
         spawned = body.payload.get("spawned_run_id")
@@ -1480,6 +1689,23 @@ def append_run_step(
                 raise HTTPException(409, "stale carried delivery")
             _check_carried_terminal(session, run, job, result, body.payload["leaseVersion"])
     child_id = body.payload.get("child_run_id")
+    budget_id = None
+    if body.kind == 'budget_handoff':
+        try:
+            size = len(json.dumps(body.payload,ensure_ascii=False,separators=(',',':'),allow_nan=False).encode('utf-8'))
+        except (ValueError,UnicodeError):
+            raise HTTPException(400,'invalid budget handoff')
+        event_id = body.payload.get('event_id')
+        if size > 8192 or not isinstance(event_id,str) or not 1 <= len(event_id) <= 400:
+            raise HTTPException(400,'budget handoff exceeds limit or lacks event identity')
+        if body.payload.get('runId') != (child_id or run_id):
+            raise HTTPException(403,'budget handoff run mismatch')
+        budget_id = 'budget:' + hashlib.sha256(json.dumps([run_id,actor,child_id,event_id]).encode()).hexdigest()
+        existing = session.get(RunStep,budget_id)
+        if existing:
+            if existing.payload != body.payload:
+                raise HTTPException(409,'budget handoff identity already used')
+            return {'ok':True,'id':existing.id,'seq':existing.seq,'conversationId':existing.conversation_id}
     terminal_id = None
     if body.kind == "run_end" and isinstance(child_id, str) and child_id:
         terminal_id = _child_terminal_id(run_id, child_id)
@@ -1487,7 +1713,7 @@ def append_run_step(
         if existing:
             return {"ok": True, "id": existing.id, "seq": existing.seq, "conversationId": existing.conversation_id}
     row = RunStep(
-        id=bible_write_id or dispatch_id or terminal_id or admission_id or new_id(),
+        id=bible_write_id or dispatch_id or terminal_id or admission_id or nested_receipt_id or budget_id or new_id(),
         conversation_id=conversation_id,
         run_id=run_id,
         turn_id=body.turn_id,
@@ -1501,15 +1727,43 @@ def append_run_step(
         session.commit()
     except IntegrityError:
         session.rollback()
-        identity = terminal_id or admission_id
+        identity = terminal_id or admission_id or nested_receipt_id or budget_id
         winner = session.get(RunStep, identity) if identity else None
-        if admission_id and winner and winner.payload.get("agent_id") != body.payload.get("agent_id"):
-            raise HTTPException(409, "子运行执行身份已绑定")
+        if admission_id and winner:
+            _check_child_binding(winner.payload, body.payload)
+        if nested_receipt_id and winner and winner.payload != body.payload:
+            raise HTTPException(409, "子运行恢复收据已经确认")
+        if budget_id and winner and winner.payload != body.payload:
+            raise HTTPException(409,'budget handoff identity already used')
         if winner is None:
             raise
         row = winner
     session.refresh(row)
     return {"ok": True, "id": row.id, "seq": row.seq, "conversationId": conversation_id}
+
+
+@router.get('/runs/{run_id}/artifact-metadata')
+def run_artifact_metadata(run_id: str, session: Session = Depends(get_session),
+    child_run_id: Annotated[str | None,Query(max_length=200)] = None,
+    parent_run_id: Annotated[str | None,Query(max_length=200)] = None):
+    """Budget checkpoints read only this run's metadata, never artifact bodies."""
+    from ..models import Artifact
+    run = session.get(AgentRun,run_id)
+    if not run:
+        raise HTTPException(404,'run not found')
+    owned_project(session,run.project_id,_demo_user())
+    target_run_id=run.id
+    if child_run_id:
+        if not parent_run_id:
+            raise HTTPException(400,'child metadata requires parent binding')
+        _child_actor(session,run.id,parent_run_id,child_run_id)
+        target_run_id=child_run_id
+    elif parent_run_id:
+        raise HTTPException(400,'child run is required')
+    rows=list(session.exec(select(Artifact.id,Artifact.version,Artifact.type).where(
+        Artifact.project_id==run.project_id,Artifact.created_by_run_id==target_run_id,Artifact.deleted_at.is_(None)
+    ).order_by(Artifact.id).limit(33)))
+    return {'artifacts':[{'id':row[0],'version':row[1],'type':row[2]} for row in rows[:32]],'hasMore':len(rows)>32}
 
 
 @router.get("/runs/{run_id}/replay")
@@ -1579,13 +1833,25 @@ def patch_job_status(
     body: dict,
     session: Session = Depends(get_session),
 ) -> Job:
-    """Worker 回写 Job 状态（Pi agent-worker / job-worker 共用）。"""
+    """Node/旧版 Worker 状态回调；持久租约 Python 任务必须由其执行身份完成。"""
     job = session.get(Job, job_id)
     if not job:
         raise HTTPException(404, "job not found")
+    if (job.payload or {}).get('workerExecutionId'):
+        raise HTTPException(409, 'Python Worker 状态只能由领取时的有效执行租约提交；请使用取消或重试入口')
+    guard_project_write(session, job.project_id)
     status = str(body.get("status") or "").strip()
     if not status:
         raise HTTPException(400, "status required")
+    # A legacy callback can arrive after trash and restore with an ORM row
+    # cached before cancellation. Only the explicit retry route may restart it.
+    with session.no_autoflush:
+        current_status = session.exec(select(Job.status).where(Job.id == job.id)).one()
+    if current_status == "cancelled":
+        if status != "cancelled":
+            raise HTTPException(409, detail={"error": "cancelled", "jobId": job.id})
+        session.refresh(job)
+        return job
     job.status = status
     if status == "running" and not job.started_at:
         job.started_at = utcnow()
@@ -1635,9 +1901,19 @@ def patch_run_status(
     run = session.get(AgentRun, run_id)
     if not run:
         raise HTTPException(404, "run not found")
+    guard_project_write(session, run.project_id)
     status = str(body.get("status") or "").strip()
     if not status:
         raise HTTPException(400, "status required")
+    # A legacy callback can arrive after trash and restore with an ORM row
+    # cached before cancellation. Only the explicit retry route may restart it.
+    with session.no_autoflush:
+        current_status = session.exec(select(AgentRun.status).where(AgentRun.id == run.id)).one()
+    if current_status == "cancelled":
+        if status != "cancelled":
+            raise HTTPException(409, detail={"error": "cancelled", "runId": run.id})
+        session.refresh(run)
+        return run
     # Fencing：带 leaseVersion 的写入必须与当前租约一致，旧 worker（已被回收）不能覆盖新状态
     if body.get("leaseVersion") is not None:
         try:
@@ -1812,3 +2088,18 @@ def patch_run_status(
                 session.rollback()
                 logger.exception("enqueue run.digest failed for run %s", run_id)
     return run
+
+
+@router.get('/jobs/{job_id}/kb-sources')
+def kb_reindex_sources(job_id: str, offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=250),
+                       session: Session = Depends(get_session)):
+    from sqlalchemy import func
+    from ..models import KbJobSource
+    job = session.get(Job, job_id)
+    if not job or job.type != 'kb.reindex_all' or job.user_id != _demo_user():
+        raise HTTPException(404, 'job not found')
+    total = session.exec(select(func.count()).select_from(KbJobSource).where(KbJobSource.job_id == job_id)).one()
+    rows = session.exec(select(KbJobSource).where(KbJobSource.job_id == job_id)
+                        .order_by(KbJobSource.doc_id).offset(offset).limit(limit)).all()
+    return {'jobId':job_id,'total':total,'offset':offset,'nextOffset':offset+len(rows) if offset+len(rows)<total else None,
+            'sources':[{'docId':r.doc_id,'title':r.title,'status':r.outcome,'error':r.error} for r in rows]}

@@ -11,6 +11,7 @@ from typing import Any, Optional
 
 from fastapi import HTTPException
 from sqlmodel import Session, select
+from sqlalchemy import update
 
 from .agent_colleagues import agent_id_from_bot_id, bot_id_aliases
 
@@ -39,16 +40,33 @@ class MemoryConflictError(Exception):
 
     def as_detail(self) -> dict[str, Any]:
         row = self.current
-        return {
-            "error": "memory_conflict",
-            "path": self.path,
-            "message": str(self),
-            "current_hash": row.hash if row else None,
-            "current_content": (row.content if row else "")[:8000] if row else "",
+        from .memory_read_pages import _fit_text, _size
+        content = (row.content or "") if row else ""
+        actual_hash = memory_hash(content) if row else None
+        metadata = {
+            "error": "memory_conflict", "path": self.path, "message": str(self),
+            "current_hash": row.hash if row else None, "current_content_hash": actual_hash,
+            "current_total_chars": len(content), "current_offset_unit": "unicode_codepoint",
             "actor": row.actor if row else None,
             "updated_at": row.updated_at.isoformat() if row and row.updated_at else None,
             "frozen": bool(row.frozen) if row else False,
+            "next": "Read versioned memory pages before merging; a truncated preview is not the whole file. Never retry stale replacement automatically.",
         }
+        def build(stop):
+            return {**metadata, "current_content": content[:stop],
+                    "current_content_truncated": stop < len(content),
+                    "current_next_char_offset": stop if stop < len(content) else None}
+        # Include the HTTP detail wrapper and leave headroom for VFS error wrapping.
+        budget = 6000
+        if _size(build(0)) > budget:
+            # Untrusted diagnostic labels must not inflate a conflict response.
+            metadata.update(actor=None, message="memory conflict", metadata_omitted=True)
+            if _size(build(0)) > budget:
+                metadata["path_digest"] = memory_hash(self.path)
+                metadata.pop("path", None)
+                metadata["current_hash"] = None
+        return _fit_text(content, 0, len(content), build, budget)
+
 
 
 class MemoryFrozenError(Exception):
@@ -331,30 +349,51 @@ def cas_write_memory(
         raise ValueError("path must be under /memories")
 
     row = session.get(MemoryFile, path)
-    if row and row.frozen:
-        raise MemoryFrozenError(path)
+    from .project_lifecycle import guard_project_write
+    matched_project = re.match(r"^/memories/projects/([^/]+)/", path)
+    project_scopes = {project_id, matched_project.group(1) if matched_project else None,
+                      row.project_id if row else None} - {None}
+    for scope in sorted(project_scopes):
+        guard_project_write(session, scope, allow_missing=True, lock=False)
+    def validate_current() -> None:
+        if row and row.frozen:
+            raise MemoryFrozenError(path)
 
-    precondition = row.hash if row else None
+        if check_cas:
+            if row is None:
+                if expected_hash not in (None, "", "*"):
+                    raise MemoryConflictError(path, None, "文件不存在，但 expected_hash 非空")
+            else:
+                if expected_hash == "*":
+                    pass
+                elif (expected_hash or "") != (row.hash or ""):
+                    raise MemoryConflictError(
+                        path,
+                        row,
+                        f"乐观并发冲突：expected={expected_hash} current={row.hash}",
+                    )
 
-    if check_cas:
-        if row is None:
-            if expected_hash not in (None, "", "*"):
-                raise MemoryConflictError(path, None, "文件不存在，但 expected_hash 非空")
-        else:
-            if expected_hash == "*":
-                pass
-            elif (expected_hash or "") != (row.hash or ""):
-                raise MemoryConflictError(
-                    path,
-                    row,
-                    f"乐观并发冲突：expected={expected_hash} current={row.hash}",
-                )
+        if row is None and not allow_create:
+            raise MemoryConflictError(path, None, "文件不存在且不允许创建")
 
-    if row is None and not allow_create:
-        raise MemoryConflictError(path, None, "文件不存在且不允许创建")
+
+    validate_current()
 
     store_id = resolve_store_id(path, project_id=project_id)
     ensure_store(session, store_id, commit=commit)
+    # ensure_store may commit its own creation. Reacquire the lifecycle barrier
+    # before changing content so trash cannot race a shared-memory write.
+    for scope in sorted(project_scopes):
+        guard_project_write(session, scope, allow_missing=True)
+    # Store creation can commit and expire the initial read. Lock the actual
+    # memory row too (shared stores have no project barrier), then re-evaluate
+    # frozen/hash/create preconditions against the committed current contents.
+    with session.no_autoflush:
+        session.execute(update(MemoryFile).where(MemoryFile.path == path)
+                        .values(hash=MemoryFile.hash).execution_options(synchronize_session=False))
+        row = session.get(MemoryFile, path, populate_existing=True)
+    validate_current()
+    precondition = row.hash if row else None
     proj = project_id
     if not proj:
         m = re.match(r"^/memories/projects/([^/]+)/", path)

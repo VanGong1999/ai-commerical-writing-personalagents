@@ -26,3 +26,8 @@ agent: imitate.wash
 
 ## 输出
 用 artifact_create 保存 qc_report，bodyMarkdown 写入对标观察、边界理由及适用的建议，再用返回的 artifactId 运行 Schema。SimilarityRisk 可跳过。禁止提供可直接拼贴的长段原句改写或全书仿写代写。
+
+
+## 硬约束
+
+保留材料来源和引用范围。相似度结果只作启发式提示，缺少对照稿时明确说明未验证。禁止据一次统计就认定原创或侵权，作者须自行确认来源授权和最终作品。

@@ -95,3 +95,39 @@ test('plain JSON schema enforces nested types and constraints', () => {
   assert.equal(validateArgs({payload:{count:1,kind:'c'}},schema).ok,false);
   assert.equal(validateArgs({payload:{count:1,kind:'a'}},schema).ok,true);
 });
+
+for(const schema of [Type.Object({path:Type.String()}),{type:'object',properties:{path:{type:'string'}}}]) {
+  test('declared root rejects unknown parameters with no private field echo '+Boolean(schema[Symbol.for('TypeBox.Kind')]),()=>{
+    const provided=toProviderSchema(schema);
+    assert.equal(provided.additionalProperties,false);
+    assert.equal(schema.additionalProperties,undefined,'do not mutate registered schema');
+    const rejected=validateArgs({path:'/file',query:'PRIVATE_VALUE',PRIVATE_KEY:'body'},schema);
+    assert.equal(rejected.ok,false);
+    assert.equal(rejected.error.error,'invalid_args');
+    assert.equal(rejected.error.rule,'additionalProperties');
+    assert.equal(JSON.stringify(rejected.error).includes('PRIVATE'),false);
+    assert.equal(validateArgs({path:'/file'},schema).ok,true);
+  });
+}
+
+test('dynamic nested body, explicit open roots and schema-valued maps stay open',()=>{
+  const schema=Type.Object({body:Type.Any(),inputs:Type.Object({})});
+  const args={body:{unknown:{text:'中文'}},inputs:{dynamic:'value'}};
+  assert.equal(validateArgs(args,schema).ok,true);
+  assert.equal(toProviderSchema(schema).properties.inputs.additionalProperties,undefined);
+  assert.equal(validateArgs({dynamic:'ok'},{type:'object',properties:{},additionalProperties:true}).ok,true);
+  const map={type:'object',properties:{},additionalProperties:{type:'string'}};
+  assert.equal(validateArgs({dynamic:'ok'},map).ok,true);
+  assert.equal(validateArgs({dynamic:7},map).ok,false);
+});
+
+test('composed declared fields join root properties without flattening their constraints',()=>{
+ const schema={type:'object',properties:{first:{type:'string'}},allOf:[{type:'object',properties:{second:{type:'integer'}},required:['second']}]};
+ const provided=toProviderSchema(schema);
+ assert.equal(validateArgs({first:'a',second:1},schema).ok,true);
+ assert.ok(Object.hasOwn(provided.properties,'second'));
+ assert.equal(provided.additionalProperties,false);
+ assert.equal(validateArgs({first:'a',second:'bad'},schema).ok,false);
+ assert.equal(validateArgs({first:'a',second:1,extra:2},schema).ok,false);
+ assert.equal(Object.hasOwn(schema.properties,'second'),false);
+});

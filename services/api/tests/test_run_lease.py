@@ -14,7 +14,8 @@ from starlette.testclient import TestClient
 from app import run_lease as lease
 from app.db import get_session
 from app.main import api, app
-from app.models import ActivityLog, AgentRun, Job, utcnow
+from app.models import ActivityLog, AgentRun, Job, Project, utcnow
+from app.seed import DEMO_USER
 
 engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
 SQLModel.metadata.create_all(engine)
@@ -36,6 +37,9 @@ def _use_test_session():
 
 
 def _mk_run(session: Session, status="queued", **kw) -> AgentRun:
+    if session.get(Project, "p1") is None:
+        session.add(Project(id="p1", user_id=DEMO_USER, title="Lease fixture", format="manju", stage="S0_SETUP"))
+        session.commit()
     run = AgentRun(agent_id="prose.episode_body", project_id="p1", status=status, **kw)
     session.add(run)
     session.commit()

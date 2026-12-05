@@ -41,3 +41,8 @@ describe("subagents", () => {
     assert.doesNotThrow(() => assertParallelSize(["a", "b", "c"]));
   });
 });
+
+it('rejects unknown roles instead of silently resolving them as custom',()=>{
+  assert.throws(()=>resolveSubagent('typo' as never),/role/i);
+  assert.equal(resolveSubagent('custom').role,'custom');
+});

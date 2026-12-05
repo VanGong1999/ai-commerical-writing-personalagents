@@ -1,3 +1,7 @@
+import {readAdvancesWork} from './readProgress.js';
+import {loadApiAcceptance,recheckApiAcceptance} from './apiAcceptance.js';
+import {withApiAcceptance,currentApiAcceptance,assertApiAcceptanceActive,poisonApiAcceptance,acceptanceFailure,isAcceptanceFailure} from './apiAcceptanceContext.js';
+import {captureAcceptance,assertAcceptance,currentAgentSkill,skillReadVersions} from './acceptanceEvidence.js';
 import { typedRole, roleOutputError, roleOutputGuide } from "./typedRoleOutput.js";
 import { canHandOffToHuman } from "./humanHandoff.js";
 import {
@@ -32,16 +36,19 @@ import {
   prefetchableBatchIndices,
 } from "@xiezuomanju/agent-runtime";
 import { lessonsPath, bootstrapRunMemory, maybeProposeLessonsDream, CORE_FACTS_BUDGET } from "./contextMemory.js";
-import { maybeCompact, resolveCompactionConfig } from "./contextCompaction.js";
+import { fitRequestContext, maybeCompact, resolveCompactionConfig } from "./contextCompaction.js";
 import { formatCategoryIndexForPrompt, resolveToolAccess, sideEffectOfTool, getCatalogEntry } from "./toolCatalog.js";
 import { normalizeToolName } from "./toolNames.js";
 import { buildResumeNote } from "./leaseKeeper.js";
 import { buildProviderTool, parseToolArgs, validateArgs } from "./toolSchema.js";
+import {promptBudgetLimit,budgetWarning,budgetHandoff,boundBudgetHandoff,previousBudgetHandoff} from './budgetDelivery.js';
 import { extractXmlToolCalls } from "./xmlToolCalls.js";
 import { persistRunStep } from "./runStepLog.js";
-import { completedKbArtifacts, countCompletionArtifacts, currentChildOutcomes, isActiveCompletionArtifact, selectCompletionArtifacts, successfulDescendantRunIds } from "./completionArtifacts.js";
+import { childOutcomeEvidence, completedKbArtifacts, countCompletionArtifacts, currentChildOutcomes, isActiveCompletionArtifact, selectCompletionArtifacts, successfulDescendantRunIds,successfulDescendantArtifactVersions,assertDeliveryVersions } from "./completionArtifacts.js";
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import {revalidationPolicy} from '../../../packages/agent-runtime/src/revalidation.ts';
+import {readonlyToolNames} from '../../../packages/agent-runtime/src/toolPolicies.ts';
 import { contextManifest, messageIdentities } from "./contextManifest.js";
 import { requestModelWithRecovery } from "./modelResponse.js";
 import { taskInputLine, admittedTask, assembleWorkingHistory, workingHistorySlots, recoveryMarker, hasExecutionHistory, causalBoundary, restoreWorkingContext, workingHash, recoveredBibleWrite, restoreBibleWriteCredit, messagesFromSteps, incompleteRoundNeedsReview, recoverReadonlyRound, recoveryToolAllowed, RECOVERY_INSPECTION_INSTRUCTION } from "./resumeReplay.js";
@@ -51,10 +58,12 @@ export async function persistEvent(store, event, bibleWriteCandidate) {
   const existing = event.payload?.event_id
     ? store?.readAll?.().find(previous => previous.payload?.event_id === event.payload.event_id)
     : undefined;
-  const recorded = existing || emit(store, { ...event, payload: {
+  let payload={
     ...event.payload, event_id: event.payload?.event_id ?? randomUUID(),
     ...(controlRunId !== event.runId ? { child_run_id: event.runId, parent_run_id: store.parentRunId } : {}),
-  } });
+  };
+  if(event.type==='budget_handoff')payload=boundBudgetHandoff(payload);
+  const recorded = existing || emit(store, { ...event, payload });
   const remote = bibleWriteCandidate ? {...recorded, payload:{...recorded.payload, bibleWriteCandidate}} : recorded;
   await persistRunStep(api, controlRunId, store?.knowledgeActor ? {...remote, executionActor:store.knowledgeActor} : remote, event.agentId, store?.controlJobId);
   if (store && !recorded.payload.child_run_id &&
@@ -122,7 +131,7 @@ const TOOL_CALLING_CONTRACT = `## 工具调用铁律
  * 按固定 Slot 顺序组装 system prompt（见 docs/agents/12-runtime-contract.md §3）。
  * 纯函数：同输入同输出；每个 Slot 带哈希，前缀变化即缓存失效信号。
  */
-export function buildAgentSystemSlots(agent, skill, harness, { coreFacts = "", lessons = "", personalization = "", format = "", task = "", scopedRole = false, scout = false, stageApproval, now = new Date() } = {}) {
+export function buildAgentSystemSlots(agent, skill, harness, { coreFacts = "", lessons = "", personalization = "", format = "", task = "", scopedRole = false, scout = false, searchableTools, stageApproval, now = new Date() } = {}) {
   const progressive = harness?.progressiveSkills !== false;
   const completion = scout ? SCOUT_COMPLETION : agent.id === "colleague.proactive"
     ? "用 checklist_open 保存待批准的提案，然后运行 HumanConfirm，等待用户确认。"
@@ -171,14 +180,21 @@ export function buildAgentSystemSlots(agent, skill, harness, { coreFacts = "", l
       .filter(Boolean)
       .join("\n"),
     skill_catalog: scopedRole ? "" : formatSkillCatalogForPrompt(listSkillIndex(), 8, { format, activePath: skillPathHint, query: `${agent.id} ${agent.description || ""} ${task.slice(0, 2000)}` }),
-    tool_index: scopedRole ? "" : formatCategoryIndexForPrompt(),
+    tool_index: scopedRole ? "" : formatCategoryIndexForPrompt(searchableTools),
     contract: scopedRole ? contract : `${contract}\n开写前若需要技能细则，先 skill_read（传 relativePath）；需要未知工具时 tool_search 后直接调用。\n经验沉淀：发现可复用的手法/教训时调用 lesson_note（仅你自己可见，不污染其他 Agent）。`,
     core_facts: coreFacts ? `## 核心事实（项目共享）\n${coreFacts}` : "",
     lessons: lessons ? `## 经验（仅你可见）\n${lessons}` : "",
   }, { ...contractBudget, core_facts: CORE_FACTS_BUDGET + 30 });
 }
 
-import { confirmNestedTerminal, nestedTerminalId, nestedRunId, runNestedProcess } from "./nestedProcess.js";
+import { confirmNestedTerminal, nestedTerminalId, nestedRunId, runNestedProcess, runWithNestedDeadline } from "./nestedProcess.js";
+import {branchAttemptCounter} from "./delegationState.js";
+import {nestedInputHash, projectNestedReplay, assertNestedOutputs} from "./nestedReplay.js";
+import {authorizedBranchRetry,assertRetryPins} from "./branchRetry.js";
+import {resolveRetainedRecovery,ownsRetainedCandidate} from './retainedArtifacts.js';
+import {assertReceiptAcceptance,assertDescendantContracts} from './contractEvidence.js';
+import {taskCompletionInstruction,contractRepairInstruction} from './taskCompletionGuidance.js';
+import {providerMessages} from "./providerMessages.js";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { criticAgents, freezeCritic } from "./criticReview.js";
@@ -302,9 +318,12 @@ function chargedTokens(events) {
   }, 0);
 }
 
-function checkPromptBudget(agent, used) {
-  const limit = Number(process.env.AGENT_MAX_PROMPT_TOKENS || (agent?.doneContract?.length > 4 ? 350_000 : 400_000));
-  if (used >= limit) throw terminalError(`prompt token budget exhausted: ${used} >= ${limit}`);
+async function checkPromptBudget(agent, used, checkpoint) {
+  const limit = promptBudgetLimit(agent);
+  if (used >= limit) {
+    await checkpoint?.();
+    throw Object.assign(terminalError(`prompt token budget exhausted: ${used} >= ${limit}`),{code:'PROMPT_BUDGET_EXHAUSTED'});
+  }
 }
 
 // Inbox revisions append to the previous authorized task. Compare snapshots
@@ -349,6 +368,7 @@ export async function openaiToolLoop({
   nested = false,
   scout = false,
   requireRecoveryInspection = false,
+  maxOutputTokens,
 }) {
   async function admit() {
     signal?.throwIfAborted();
@@ -365,7 +385,7 @@ export async function openaiToolLoop({
     ? tools._allGated.filter(tool => tools._callableSet.has(tool.name))
     : tools._allGated || tools;
   const callableSet = tools._callableSet || new Set(tools.map((t) => t.name));
-  const catalogNames = tools._catalogNames?.length ? tools._catalogNames : allGated.map((t) => t.name);
+  const catalogNames = (tools._catalogNames?.length ? tools._catalogNames : allGated.map((t) => t.name)).filter(name=>callableSet.has(name));
   const loadedOrder = [...(tools._initialVisibleNames || tools.map((t) => t.name))];
   const loadedSet = new Set(loadedOrder);
   const MAX_LOADED = Number(process.env.AGENT_MAX_LOADED_TOOLS || 20);
@@ -375,7 +395,7 @@ export async function openaiToolLoop({
     const ordered = [];
     for (const n of loadedOrder) {
       const t = byName.get(n);
-      if (t && !ordered.find((x) => x.name === t.name)) ordered.push(t);
+      if (t && callableSet.has(t.name) && !ordered.find((x) => x.name === t.name)) ordered.push(t);
     }
     return ordered;
   }
@@ -426,6 +446,7 @@ export async function openaiToolLoop({
     format: inputFormat,
     task: skillContext,
     scopedRole: tools._scopedRole, scout,
+    searchableTools:new Set([...(tools._searchableSet || callableSet)].filter(name=>callableSet.has(name))),
     stageApproval,
   });
   const messages = [{ role: "system", content: assembled.system }];
@@ -517,10 +538,33 @@ export async function openaiToolLoop({
   let tokenCompletion = 0;
   let tokenCacheHit = 0;
   let tokenCacheMiss = 0;
-  // 预算口径：缓存命中 token 按 1/10 计价（OpenAI 兼容缓存价约输入价的 10%），
-  // 避免长任务因「重复发送的缓存前缀」被按原价误判烧 Token。
+  // Engineering input-budget units retain the existing 0.1 cache-hit weight.
+  // This is neither the provider's actual bill nor a total-token measurement.
   let budgetTokens = chargedTokens(priorEvents);
-  const checkBudget = () => checkPromptBudget(agent, budgetTokens);
+  const budgetLimit=promptBudgetLimit(agent);
+  let budgetTurn=0;
+  const budgetRecords=new Set();
+  async function saveBudgetHandoff(phase,reason,extra={}) {
+    const key=`${phase}:${reason}`;
+    if(budgetRecords.has(key))return;
+    await admit();
+    let artifacts,artifactsTruncated=false;
+    try {
+      const metadata=await api.listRunArtifactMetadata(runId,{controlRunId:sessionStore?.controlRunId,parentRunId:sessionStore?.parentRunId,signal});
+      if(Array.isArray(metadata?.artifacts))artifacts=metadata.artifacts;
+      artifactsTruncated=metadata?.hasMore===true;
+    } catch(error) {
+      if(isAcceptanceFailure(error)||error?.code==='RUN_STEP_PERSIST_FAILED'||signal?.aborted||error?.name==='AbortError'||error?.code==='ABORT_ERR')throw error;
+    }
+    await admit();
+    const payload={...budgetHandoff({runId,phase,reason,used:budgetTokens,limit:budgetLimit,turn:budgetTurn+1,
+      maxTurns:harness.maxTurns,messages,scope:tools._budgetReadScope || [projectId,'worker'],artifacts}),
+      ...(artifactsTruncated?{artifactsTruncated:true}:{}),...extra,
+      event_id:`budget:${runId}:${phase}:${reason}:${turnId || 'start'}`};
+    await record(sessionStore,{type:'budget_handoff',runId,agentId:agent.id,payload});
+    budgetRecords.add(key);
+  }
+  const checkBudget = () => checkPromptBudget(agent,budgetTokens,()=>saveBudgetHandoff('limit_reached','prompt_budget'));
   let errorSig = "";
   let errorSigHits = 0;
   let stagnantTurns = 0;
@@ -535,6 +579,8 @@ export async function openaiToolLoop({
     tool_not_allowed: 0,
     tool_crash: 0,
     skill_not_found: 0,
+    memory_lookup_unavailable: 0,
+    invalid_memory_lookup_response: 0,
   };
   const toolClearTurn = Number(process.env.AGENT_TOOL_CLEAR_TURN || 10);
   const stagnantLimit = Number(process.env.AGENT_STAGNANT_TURNS || 12);
@@ -570,8 +616,9 @@ export async function openaiToolLoop({
     }
   }
   for (let turn = 0; turn < maxTurns; turn += 1) {
+    budgetTurn=turn;
     await admit();
-    checkBudget();
+    await checkBudget();
     let original;
     let mode = "normal";
     let forcedEvent;
@@ -579,7 +626,7 @@ export async function openaiToolLoop({
     let attempt = 0;
     async function compactWithBudget(options) {
       if (agent.custom) return {messages:options.messages};
-      checkBudget();
+      await checkBudget();
       let summaryUsage;
       let summaryAdmissionError;
       const summaryId = turnId + "/summary/" + (attempt + 1);
@@ -598,7 +645,8 @@ export async function openaiToolLoop({
       try {
         const cfg = turn === 0 && workingContext?.preserveFrom
           ? {...options.cfg, preserveFrom:workingContext.preserveFrom} : options.cfg;
-        const result = await maybeCompact({...options, cfg, api:meteredApi});
+        const readProofs=tools._readProofMessages?.(options.messages);
+        const result = await maybeCompact({...options, cfg:readProofs?{...cfg,preserveToolResult:message=>readProofs.has(message)}:cfg, api:meteredApi});
         if (summaryAdmissionError) throw summaryAdmissionError;
         signal?.throwIfAborted();
         if (result.event) mode = result.event.kind;
@@ -647,7 +695,7 @@ export async function openaiToolLoop({
         publish({ type: "token", text: `\n[steer] ${String(text).slice(0, 120)}\n` });
       }
     } catch (error) {
-      if (error?.code === "RUN_STEP_PERSIST_FAILED") throw error;
+      if (isAcceptanceFailure(error)||error?.code === "RUN_STEP_PERSIST_FAILED") throw error;
       /* ignore steer poll errors */
     }
 
@@ -681,7 +729,7 @@ export async function openaiToolLoop({
       messages.push(...compactOut.messages);
       await recordCompaction(ev, messages);
       if (ev.kind === "handoff") {
-        if (!scout) void api
+        if (!scout && harness.securityMode !== 'readonly') void api
           .putMemoryFile({
             path: `/memories/projects/${projectId}/journal/handoff-${runId}-${ev.handoffs}.md`,
             content: ev.pack,
@@ -738,15 +786,16 @@ export async function openaiToolLoop({
       prevToolOrder = order;
     }
     const providerTools = sendTools.filter(tool => (!commission || tool.name === "scan_length") && recoveryToolAllowed(recoveryInspectionRequired, tool.name, name => isReadOperation(name, {}))).map((t) => buildProviderTool(t));
-    checkBudget();
+    await checkBudget();
     const gatedIndex = buildToolIndex(allGated);
     let commissionedScanArgs;
     const completion = await requestModelWithRecovery({
       messages, signal, maxRepairs: commission ? 0 : 2,
       validateCall(name, args) {
-        const tool = lookupTool(gatedIndex, name);
+        const tool = callableSet.has(name) ? lookupTool(gatedIndex, name) : undefined;
         const validated = tool && validateArgs(args, tool.parameters);
-        if (!validated?.ok) throw new Error("工具或参数无效：" + name);
+        if (!validated?.ok) throw new Error("工具或参数无效：" + (tool?.name || '<unknown>') +
+          (validated?.error?.rule === 'additionalProperties' ? '。'+validated.error.next : ''));
         if (commission && name === "scan_length") commissionedScanArgs = validated.args;
       },
       request: () => withSpan("model_call", { turn, agentId: agent.id, runId }, async () => {
@@ -755,24 +804,48 @@ export async function openaiToolLoop({
           forcedEvent = undefined;
         }
         await guideLengthRevision();
+        const requestBudget = await api.getContextBudget?.();
+        const outputCap = maxOutputTokens ? Math.min(requestBudget?.outputTokens || 8192,maxOutputTokens) : requestBudget?.outputTokens;
+        const warning=budgetWarning({used:budgetTokens,limit:budgetLimit,turn,maxTurns});
+        const fitted = await fitRequestContext({messages, tools:providerTools, budget:outputCap ? {...requestBudget,outputTokens:outputCap} : requestBudget,
+          optionalHint:warning?.message,
+          prepare:candidate=>tools._prepareReadContext?.(candidate) || candidate,
+          compact: () => compactWithBudget({messages,
+            cfg:{...compactionCfg, triggerTokens:0, triggerRatio:0, keepTailTokens:1},
+            state:compactState, projectId, agentId:agent.id, runId, goal,
+            getArtifactIds:() => gatherArtifactIds(projectId, completionScope)}),
+        }).catch(async error => {
+          if (error.requestBudget) await record(sessionStore,{type:'context',runId,agentId:agent.id,payload:{budgetFailure:error.requestBudget}});
+          if(error.code==='context_budget_exceeded')await saveBudgetHandoff('limit_reached','context_budget');
+          throw error;
+        });
+        if (fitted.messages !== messages) {
+          messages.splice(0, messages.length, ...fitted.messages);
+          if (fitted.event) await recordCompaction(fitted.event, messages);
+        }
+        tools._setReadContext?.(messages);
+        await checkBudget();
+        if(warning)await saveBudgetHandoff('warning',warning.reason,{hintIncluded:fitted.optionalHintIncluded});
+        const requestMessages=fitted.requestMessages || messages;
         await admit();
         callId = turnId + "/" + (++attempt);
         await record(sessionStore, { type: "model_call", runId, agentId: agent.id,
-          payload: { turn, messages: messages.length, callId,
+          payload: { turn, messages: requestMessages.length, callId,
             ...(commission ? {editorialAdmissionId:editorial.id, leaseVersion:workingContext.leaseVersion} : {}), manifest: contextManifest({
-            messages, original: mode === "normal" ? messages : original, tools: providerTools, mode,
+            messages:requestMessages, original: mode === "normal" ? requestMessages : original, tools: providerTools, mode,
             identities, slots: assembled.slots, sources: slotSources, references: contextReferences, taskPrompt: prompt,
           }) } });
         mode = "normal";
         if (commission) editorial.sent = true;
         return api.agentChat(
           {
-            messages,
+            messages:providerMessages(requestMessages),
             tools: providerTools.length ? providerTools : undefined,
             temperature: toolTemperature,
             runId,
             projectId,
             agentId: agent.id,
+            ...(outputCap ? {maxTokens:outputCap} : {}),
             ...(evalModel ? { model: evalModel } : {}),
             ...(config.reasoningEffort
               ? { extraBody: { reasoning_effort: config.reasoningEffort } }
@@ -787,7 +860,7 @@ export async function openaiToolLoop({
       onCompletion: completion => recordUsage(completion, turn, callId),
       onRepair: async info => {
         await admit();
-        checkBudget();
+        await checkBudget();
         if (repairRound >= harness.maxRepairRounds) throw terminalError("模型修复轮次已耗尽");
         repairRound++;
         publish({ type: "token", text: `\n[model-repair] ${info.reason} (${info.attempt}/2)\n` });
@@ -804,10 +877,13 @@ export async function openaiToolLoop({
             successfulTools: tools._successfulTools, userAcks: {},
           }).repairHint : "",
         });
-        checkBudget();
+        await checkBudget();
         forcedEvent = forced.event;
         return forced.messages;
       },
+    }).catch(async error=>{
+      if(error?.code==='context_budget_exceeded')await saveBudgetHandoff('limit_reached','context_budget');
+      throw error;
     });
 
     const msg = completion.choices[0]?.message;
@@ -920,7 +996,6 @@ export async function openaiToolLoop({
           break;
         }
         repairRound += 1;
-        hitMaxTurns = false;
         const repairPrompt = scout ? ev.failed.map(check => check.message).join("\n") + "\n" + SCOUT_COMPLETION : agent.id === "topic.genre_trim"
           ? [ev.failed.map(check => check.message).join("\n"), genreReportInstruction(runId)].join("\n")
           : ev.repairHint;
@@ -934,7 +1009,7 @@ export async function openaiToolLoop({
           role: "user",
           content: scout || tools._pipelineSetup || agent.id === "topic.genre_trim" || agent.id === "qc.bible_guard"
             ? repairPrompt
-            : `${ev.repairHint}\n这是第 ${repairRound}/${harness.maxRepairRounds} 次踢回。产物必须通过 artifact.create 创建（fs_write / memory_write 都不产生产物、不计数）。请继续调用 artifact.create 补齐，禁止空口宣称完成。`,
+            : contractRepairInstruction(ev,repairRound,harness.maxRepairRounds,completionScope?.retainedRecovery),
         });
         publish({
           type: "token",
@@ -987,6 +1062,7 @@ export async function openaiToolLoop({
     }
 
     const batchHints = [];
+    let batchReadProgress=false;
     let circuitError;
     for (const call of toolCalls) {
       let name = normalizeToolName(call.function?.name);
@@ -1054,6 +1130,11 @@ export async function openaiToolLoop({
         isError = true;
         errCode = "circuit_open";
         resultText = JSON.stringify({ok:false,error:errCode,sideEffect:false});
+      } else if (!callableSet.has(name)) {
+        isError = true;
+        errCode = 'tool_not_callable';
+        resultText = JSON.stringify({ok:false,isError:true,error:errCode,retryable:false,sideEffect:false,
+          message:'此工具不属于当前执行范围；请使用本轮提供的工具核验结果。'});
       } else if (!recoveryToolAllowed(recoveryInspectionRequired, name, candidate => isReadOperation(candidate, operationArgs))) {
         isError = true;
         errCode = "recovery_inspection_required";
@@ -1150,8 +1231,9 @@ export async function openaiToolLoop({
               }
             }
           } catch (err) {
-            if (signal?.aborted && err === signal.reason) throw err;
-            if (name === "subagent_spawn" && err?.code === "RUN_STEP_PERSIST_FAILED") throw err;
+            if (isAcceptanceFailure(err)||err?.code==='RUN_STEP_PERSIST_FAILED')throw err;
+            // An already uncertain mutation still needs its inspection receipt.
+            if(err?.code!=='mutation_result_unknown'&&((signal?.aborted&&err===signal.reason)||err?.name==='AbortError'||err?.code==='ABORT_ERR'))throw err;
             isError = true;
             const uncertainWrite = err?.code === "mutation_result_unknown" && seKindPending !== "none";
             errCode = uncertainWrite ? "mutation_result_unknown" : "tool_crash";
@@ -1251,6 +1333,18 @@ export async function openaiToolLoop({
         payload: { name, result: String(resultText), status: toolStatus, id: call.id,
           ...(!isError && artifactWrite ? {artifactWrite} : {}) },
       }, !isError ? bibleWriteCandidate : undefined);
+      if (!isError) {
+        const progress=tools._observeReadProgress?.(name,args,String(resultText),call.id);
+        if(progress){
+          batchReadProgress ||= readAdvancesWork(progress);
+          await record(sessionStore,{type:'read_progress',runId,agentId:agent.id,
+            payload:{...progress,tool:name,toolCallId:call.id}});
+          if(progress.hint){
+            batchHints.push({role:'user',content:'【读取诊断】'+progress.hint});
+            publish({type:'token',text:'\n[read-progress] '+progress.hint+'\n'});
+          }
+        }
+      }
       if (!isError) workingContext?.acceptBibleReplacement?.(substantiveBibleWrite);
       lengthRevision?.observe(toolCallEvent);
       lengthRevision?.observe(toolResultEvent);
@@ -1296,7 +1390,7 @@ export async function openaiToolLoop({
       });
     }
 
-    // 无进展检测：产物数与门禁通过数不变
+    // 新的可见原文/定位证据及显式重读，也属于只读任务进展。
     try {
       const arts = completionScope?.knowledgeReports ? await completionScope.knowledgeReports() : await api.listArtifacts(projectId).catch(() => []);
       if (harness.enforceDoneContract && !recoveryInspectionRequired && ["colleague.proactive","qc.human_checklist","qc.human_qc_duanju"].includes(agent.id) &&
@@ -1313,7 +1407,7 @@ export async function openaiToolLoop({
       ).length;
       // 新增：首现的新门禁证据也视为进展（弱模型「探测 gate 语义」是有价值的学习轮次）
       const gateIdProgress = Object.keys(gateEvidence).length > lastGateIdCount;
-      if (artCount === lastArtifactCount && gatePass === lastGatePassCount && !gateIdProgress) {
+      if (artCount === lastArtifactCount && gatePass === lastGatePassCount && !gateIdProgress && !batchReadProgress) {
         stagnantTurns += 1;
       } else {
         stagnantTurns = 0;
@@ -1361,6 +1455,10 @@ export async function openaiToolLoop({
     }
   }
 
+  if(hitMaxTurns&&exitReason==='model_stop') {
+    exitReason='max_turns';
+    await saveBudgetHandoff('limit_reached','turn_budget');
+  }
   if (recoveryInspectionRequired) throw terminalError("中断恢复核查尚未完成：必须先 artifact_list 核对产物后才能继续写入或验收");
   if (lengthRevision?.pending && exitReason !== "done_contract_pass") {
     throw terminalError(`正文修订尚未完成，最近草稿见 scan_length 调用 ${lengthRevision.pending.id}（${lengthRevision.pending.n} 字）。`);
@@ -1421,13 +1519,18 @@ export async function runNestedAgentJob({
   parentRunId,
   controlRunId,
   controlJobId,
+  controlLeaseVersion,
   admitChild,
   checkAdmission,
   securityMode,
   publish,
   signal,
+  resumeRunId,
 }) {
-  const nestedId = nestedRunId(parentRunId, depth);
+  if (resumeRunId && (!resumeRunId.startsWith(`nested_${parentRunId}_${depth}_`) || !resumeRunId.endsWith('_run'))) {
+    throw Object.assign(new Error('Invalid branch recovery identity'),{code:'BRANCH_RETRY_INVALID'});
+  }
+  const nestedId = resumeRunId ? resumeRunId.slice(0,-4) : nestedRunId(parentRunId, depth);
   const job = {
     id: nestedId,
     projectId,
@@ -1443,6 +1546,7 @@ export async function runNestedAgentJob({
       parentRunId,
       controlRunId: controlRunId || parentRunId,
       controlJobId,
+      controlLeaseVersion,
     },
   };
   const run = {
@@ -1459,16 +1563,24 @@ export async function runNestedAgentJob({
     }
   };
 
-  await admitChild?.(run.id);
+  await admitChild?.(run.id, {inputHash:nestedInputHash(run.inputJson)});
   try {
     if (SUBAGENT_FORK) {
       return await runNestedProcess({ args: [NESTED_ENTRY],
-        env: { ...process.env, NESTED_AGENT_SPEC: JSON.stringify({ job, run }) },
+        spec: { job, run },
         publish: wrapPublish, signal, checkAdmission });
     }
-    return await runAgentJob({ job, run, publish: wrapPublish, signal, checkAdmission });
+    return await runWithNestedDeadline(childSignal => runAgentJob({
+      job, run, publish: wrapPublish, signal: childSignal,
+      checkAdmission: async () => {
+        childSignal.throwIfAborted();
+        await checkAdmission?.();
+        childSignal.throwIfAborted();
+      },
+    }), {signal});
   } catch (error) {
     return { runId: run.id, status: signal?.aborted ? "cancelled" : "failed",
+      errorCode: ["mutation_result_unknown", "RUN_STEP_PERSIST_FAILED"].includes(error?.code) ? error.code : signal?.aborted ? "SUBAGENT_CANCELLED" : error?.code || "SUBAGENT_EXECUTION_FAILED",
       exitReason: String(signal?.reason?.message || error?.message || error), terminalProofRequired: true };
   }
 }
@@ -1489,7 +1601,7 @@ export function writtenVersions(events, runId, projectId, ids) {
   const selected = new Set(ids);
   for (const event of events) {
     const p = event.payload;
-    if (event.type !== "tool_result" || event.runId !== runId || p?.child_run_id ||
+    if (event.type !== "tool_result" || event.runId !== runId || (p?.child_run_id && p.child_run_id !== runId) ||
         p?.status !== "done") continue;
     let row = p.artifactWrite;
     if (!row) {
@@ -1596,7 +1708,27 @@ export function canCarryBibleWrite(replay, steps) {
   });
 }
 
-export async function runAgentJob({ job, run, publish, signal, onProgress, checkInterrupt, checkAdmission, execState, resume }) {
+export async function runAgentJob(options) {
+  await options.checkAdmission?.();
+  if(!(options.job?.projectId||options.run?.projectId))throw new Error('projectId required for agent run');
+  const parent=currentApiAcceptance()?.proof;
+  const proof=await loadApiAcceptance(api);
+  if(parent&&proof.hash!==parent.hash)throw poisonApiAcceptance(acceptanceFailure('API_ACCEPTANCE_CHANGED','父子任务的 API 验收版本不一致，已停止委派。'));
+  return withApiAcceptance(proof,async()=>{
+    try{
+      const result=await executeAgentJob(options);
+      await recheckApiAcceptance(api);
+      return result;
+    }catch(error){
+      // Lease/cancellation adapters may wrap an error. Preserve the original
+      // observed version rejection so it cannot become an automatic retry.
+      assertApiAcceptanceActive();
+      throw error;
+    }
+  });
+}
+
+async function executeAgentJob({ job, run, publish, signal, onProgress, checkInterrupt, checkAdmission, execState, resume }) {
   await checkAdmission?.();
   const reportProgress = (pct, stage) => {
     try {
@@ -1629,7 +1761,25 @@ export async function runAgentJob({ job, run, publish, signal, onProgress, check
   const subagentRole = job.payload?.nested ? job.payload.subagentRole : undefined;
   const scout = subagentRole === "scout";
   const nestedStrictAllowlist = Boolean(job.payload?.nestedStrictAllowlist);
-  const toolsAllowlist = job.payload?.toolsAllowlist || null;
+  let toolsAllowlist = job.payload?.toolsAllowlist || null;
+  const revalidation=job.payload?.revalidation;
+  if ((run?.inputJson || job.payload?.input)?.revalidationOf && !revalidation)
+    throw Object.assign(new Error('重新验收缺少作者持久准入，请使用稿件重新验收入口。'),{code:'RUN_CONTRACT_CHANGED',retryable:false});
+  const verifyRevalidation = async () => {
+    if(!revalidation)return;
+    let admitted;
+    try{admitted=await api.getRevalidationAdmission(run?.id || job.id,job.id);}
+    catch(error){if(isAcceptanceFailure(error))throw error;throw Object.assign(new Error('重新验收的来源、版本或准入无法核对，请刷新后重新选择。'),{code:'RUN_CONTRACT_CHANGED',retryable:false});}
+    const selected=run?.inputJson || job.payload?.input || {};
+    const policy=revalidationPolicy(agent);
+    if(knowledge || job.payload?.nested || !policy.eligible || policy.definitionHash!==revalidation.definitionHash ||
+      !isDeepStrictEqual(admitted,revalidation) || !isDeepStrictEqual(selected.revalidationOf,revalidation) ||
+      !isDeepStrictEqual(selected.reuseArtifactVersions,revalidation.artifactVersions) ||
+      !isDeepStrictEqual([...(selected.reuseArtifactIds || [])].sort(),Object.keys(revalidation.artifactVersions).sort()))
+      throw Object.assign(new Error(policy.reason || '重新验收的岗位、原合同或作者选择已变化。'),{code:'RUN_CONTRACT_CHANGED',retryable:false});
+  };
+  await verifyRevalidation();
+  if(revalidation){const reads=new Set(readonlyToolNames());toolsAllowlist=agent.tools.filter(name=>reads.has(name));}
 
   const runSpan = startSpan("agent.run", {
     runId: run?.id || job.id,
@@ -1642,7 +1792,7 @@ export async function runAgentJob({ job, run, publish, signal, onProgress, check
   try {
   return await withExistingSpan(runSpan, async () => {
   const harness = resolveHarness({
-    securityMode: job.payload?.securityMode || process.env.AGENT_SECURITY_MODE || "safe",
+    securityMode: revalidation ? 'readonly' : job.payload?.securityMode || process.env.AGENT_SECURITY_MODE || "safe",
     maxTurns: Number(job.payload?.maxTurns || process.env.AGENT_MAX_TURNS || 24),
     maxRepairRounds: Number(job.payload?.maxRepairRounds || 3),
     // 默认落盘：会话事件日志是崩溃恢复与「log is the agent」的地基。
@@ -1650,8 +1800,10 @@ export async function runAgentJob({ job, run, publish, signal, onProgress, check
     enforceDoneContract: process.env.AGENT_ENFORCE_DONE !== "false",
   });
 
-  if (scout) harness.enforceDoneContract = true;
+  if (scout || revalidation) harness.enforceDoneContract = true;
   if (knowledge) { harness.progressiveSkills = false; harness.enforceDoneContract = true; }
+  const acceptanceEnforcement={enforceDoneContract:harness.enforceDoneContract};
+  const initialAcceptance=captureAcceptance(agent,skill,[],acceptanceEnforcement);
   const runId = run?.id || job.id;
   const sessionStore = harness.sessionRoot
     ? createJsonlSessionStore(defaultSessionPath(harness.sessionRoot, runId))
@@ -1678,7 +1830,7 @@ export async function runAgentJob({ job, run, publish, signal, onProgress, check
 
   let input = run?.inputJson || job.payload?.input || {};
   // 评测沙箱 A/B：仅当输入显式带 __evalOverrides 时生效（由离线评测 runner 注入）
-  const evalOverrides = !knowledge &&
+  const evalOverrides = !revalidation && !knowledge &&
     input && typeof input === "object" && input.__evalOverrides && typeof input.__evalOverrides === "object"
       ? input.__evalOverrides
       : {};
@@ -1689,9 +1841,16 @@ export async function runAgentJob({ job, run, publish, signal, onProgress, check
   let replay;
   let remoteSteps = [];
   let stageApproval;
-  const replayRequired = Boolean(resume?.checkpoint || (!job.payload?.nested && job.leaseVersion > 0));
+  let retainedRecovery;
+  const replayRequired = Boolean(job.payload?.nested || resume?.checkpoint || job.leaseVersion > 0);
   try {
-    replay = await api.getRunReplay?.(runId);
+    replay = await api.getRunReplay?.(job.payload?.nested ? job.payload.controlRunId || job.payload.parentRunId : runId);
+    if (job.payload?.nested) {
+      retainedRecovery=resolveRetainedRecovery(replay,input,{runId,parentRunId:job.payload.parentRunId,projectId});
+      if (retainedRecovery) retainedRecovery.controlLeaseVersion=job.payload.controlLeaseVersion;
+    }
+    if (job.payload?.nested) replay = projectNestedReplay(replay,{controlRunId:job.payload.controlRunId || job.payload.parentRunId,
+      parentRunId:job.payload.parentRunId,runId,agentId,projectId,input,jobId:job.id});
     if (replayRequired && !Array.isArray(replay?.steps)) throw new Error("replay unavailable");
     remoteSteps = Array.isArray(replay?.steps) ? replay.steps : [];
     // The separate initial Run read may be unavailable or older than the lease.
@@ -1706,7 +1865,8 @@ export async function runAgentJob({ job, run, publish, signal, onProgress, check
         approval?.messageId && approval.executionId === input.pipelineExecutionId && approval.stageId === input.pipelineStageId) {
       stageApproval = approval;
     }
-  } catch {
+  } catch (error) {
+    if (isAcceptanceFailure(error)||String(error?.code || '').startsWith('SUBAGENT_')) throw error;
     if (replayRequired) throw new Error("无法读取执行账本，已停止断点恢复，请检查控制面连接");
     remoteSteps = [];
   }
@@ -1716,27 +1876,81 @@ export async function runAgentJob({ job, run, publish, signal, onProgress, check
     (step.payload?.spawning_run_id || step.payload?.parent_run_id) === runId);
   const replayInput = replay?.run?.id === runId ? replay.run.inputJson : undefined;
   const childSteps = replayInput && (replayInput.steerRevision ?? null) !== (input.steerRevision ?? null) ? [] : remoteSteps;
-  let childFailed = currentChildOutcomes(childSteps, runId, input.steerRevision).some(({outcome}) =>
-    outcome.withheld || ["failed", "cancelled"].includes(outcome.status));
+  const replayedChildren = currentChildOutcomes(childSteps, runId, input.steerRevision);
+  const delegationRetry = authorizedBranchRetry(remoteSteps,{admissionId:job.payload?.branchRetryAdmissionId,runId,jobId:job.id,
+    revision:input.steerRevision,leaseVersion:job.leaseVersion});
+  const nextBranchAttempt = branchAttemptCounter(childSteps,runId);
+  const failedChild = outcome => outcome.withheld || ["failed", "cancelled"].includes(outcome.status);
+  let childFailed = replayedChildren.some(({outcome}) => outcome.required !== false && failedChild(outcome));
+  const optionalChildFailures = new Map(replayedChildren
+    .filter(({outcome}) => outcome.required === false && failedChild(outcome))
+    .map(({child, outcome}) => [child, {runId:child, status:outcome.status, exitReason:outcome.exitReason, errorCode:outcome.errorCode}]));
   const provenDescendantRunIds = successfulDescendantRunIds(childSteps, runId, input.steerRevision);
+  const descendantArtifactVersions=successfulDescendantArtifactVersions(childSteps,runId,input.steerRevision);
+  assertDescendantContracts(childSteps,provenDescendantRunIds);
+  const recheckDescendants = async () => {
+    if(!provenDescendantRunIds.size)return;
+    const current=await api.getRunReplay(job.payload?.nested ? job.payload.controlRunId || job.payload.parentRunId : runId);
+    if(!Array.isArray(current?.steps))throw Object.assign(new Error('无法重新核对子任务验收账本，旧交付暂不复用。'),{code:'RUN_STEP_PERSIST_FAILED'});
+    assertDescendantContracts(current.steps,provenDescendantRunIds);
+  };
+  const recheckCachedAcceptance = async result => {
+    await recheckApiAcceptance(api);
+    await verifyRevalidation();
+    await recheckDescendants();
+    if (input.reuseArtifactIds?.length) {
+      const rows=await api.listArtifacts(projectId);
+      selectCompletionArtifacts(rows,{runId,projectId,reuseArtifactIds:input.reuseArtifactIds,reuseArtifactVersions:input.reuseArtifactVersions});
+      assertDeliveryVersions(result,rows,projectId);
+    }
+    assertReceiptAcceptance(result,agent,{skill:knowledge?skill:currentAgentSkill(agent),enforcement:acceptanceEnforcement});
+  };
+
   const clearChildCredit = () => {
     childFailed = false;
+    optionalChildFailures.clear();
     provenDescendantRunIds.clear();
+    descendantArtifactVersions.clear();
   };
   // A failed final PATCH is redelivered from the acknowledged execution ledger.
   const inputHash = createHash("sha256").update(JSON.stringify(input)).digest("hex").slice(0, 24);
   const saved = remoteSteps.findLast(s => s.kind === "receipt" && !s.payload?.child_run_id &&
+    (!delegationRetry || s.seq > remoteSteps.find(row=>row.id===delegationRetry.admissionId).seq) &&
     s.payload?.jobId === job.id && s.payload.terminalResult?.runId === runId &&
     s.payload.terminalResult.status === "succeeded" &&
     s.payload.terminalResult.receipt?.inputHash === inputHash &&
     (s.payload.terminalResult.descendantRunIds || []).every(id => provenDescendantRunIds.has(id)));
-  if (saved && !saved.payload.terminalResult.bibleWriteStepId) return saved.payload.terminalResult;
+  if (saved) assertReceiptAcceptance(saved.payload.terminalResult,agent,{skill,enforcement:acceptanceEnforcement});
+  if (saved && !saved.payload.terminalResult.bibleWriteStepId) {
+    if (agent.id==='orch.writing') {
+      await checkAdmission?.();
+      assertDeliveryVersions(saved.payload.terminalResult,await api.listArtifacts(projectId),projectId);
+    }
+    if (job.payload?.nested) {
+      await checkAdmission?.();
+      assertNestedOutputs(saved.payload.terminalResult,await api.listArtifacts(projectId),projectId,remoteSteps,retainedRecovery);
+      if (replay.nestedTerminalPending) {
+        const confirmed = await confirmNestedTerminal({runId,status:'succeeded',exitReason:saved.payload.terminalResult.exitReason},
+          () => api.getRunReplay(job.payload.controlRunId || job.payload.parentRunId),
+          payload => persistEvent(sessionStore,{type:'run_end',runId,agentId:agent.id,payload}));
+        if (confirmed.status !== 'succeeded') throw Object.assign(new Error('Nested terminal evidence changed'),{code:'SUBAGENT_ALREADY_TERMINAL'});
+      }
+      await checkAdmission?.();
+    }
+    await recheckCachedAcceptance(saved.payload.terminalResult);
+    return saved.payload.terminalResult;
+  }
+  if (replay?.nestedTerminal) throw Object.assign(new Error('Nested terminal result could not be verified'),{code:'SUBAGENT_ALREADY_TERMINAL'});
   const aggregateChildren = agent.id === "orch.writing";
   const completionScope = {
     runId,
+    projectId,
+    retainedRecovery,
     reuseArtifactIds: knowledge ? [] : input.reuseArtifactIds ?? [],
+    reuseArtifactVersions: knowledge ? undefined : input.reuseArtifactVersions,
     knowledgeReports: knowledge ? () => api.knowledgeReports(runId, job.id, knowledge.version) : undefined,
     descendantRunIds: aggregateChildren ? provenDescendantRunIds : new Set(),
+    ...(aggregateChildren ? {descendantArtifactVersions} : {}),
   };
   if (agent.id === "kb.report_pipeline") {
     completionScope.docId = input.doc_id ?? input.sourceDocId;
@@ -1744,7 +1958,7 @@ export async function runAgentJob({ job, run, publish, signal, onProgress, check
       artifacts ?? await api.listArtifacts(projectId), await api.listKbReports(completionScope.docId),
       {...completionScope, projectId});
   }
-  if (!knowledge && input.reuseArtifactIds != null) selectCompletionArtifacts(await api.listArtifacts(projectId), completionScope);
+  if (!knowledge && (input.reuseArtifactIds != null || input.reuseArtifactVersions != null)) selectCompletionArtifacts(await api.listArtifacts(projectId), completionScope);
   const remoteEvents = stepsToSessionEvents(remoteSteps, runId);
   // A locally appended but unacknowledged length correction has not been
   // delivered. Its stable event ID can be confirmed when the run resumes.
@@ -1773,6 +1987,7 @@ export async function runAgentJob({ job, run, publish, signal, onProgress, check
       workingContext.endorsedWrite = snapshot => recoveredBibleWrite(snapshot, writeScope());
       if (saved?.payload.terminalResult.bibleWriteStepId && workingContext.endorsedWrite(replay) === saved.payload.terminalResult.bibleWriteStepId) {
         await checkAdmission();
+        await recheckCachedAcceptance(saved.payload.terminalResult);
         return saved.payload.terminalResult;
       }
     }
@@ -1784,6 +1999,20 @@ export async function runAgentJob({ job, run, publish, signal, onProgress, check
     };
   }
 
+  // Preserve the budget boundary even when an uncertain write requires the
+  // stronger human-inspection refusal below. Never replay that write.
+  if(recovering&&chargedTokens(priorEvents)>=promptBudgetLimit(agent)) {
+    signal?.throwIfAborted();await checkAdmission?.();
+    const event_id=`budget:${runId}:recovery:prompt_budget:${promptBudgetLimit(agent)}:${chargedTokens(priorEvents)}`;
+    if(!remoteSteps.some(step=>step.kind==='budget_handoff'&&step.payload?.runId===runId&&step.payload.event_id===event_id)) {
+      const previous=previousBudgetHandoff(remoteSteps,runId);
+      await persistEvent(sessionStore,{type:'budget_handoff',runId,agentId:agent.id,payload:{
+        ...budgetHandoff({runId,phase:'limit_reached',reason:'prompt_budget',used:chargedTokens(priorEvents),
+          limit:promptBudgetLimit(agent),messages:[],scope:[],artifacts:undefined}),
+        ...(previous?{previousHandoffStepId:previous.id}:{}),recoveryBoundary:true,event_id,
+      }});
+    }
+  }
   // 精确断点续跑：从控制面 RunStep 重建 OpenAI messages 历史与游标，替代「仅注入 resumeNote」的软续跑。
   // rebuilt.resumeCursor 是「步骤下标」（供增量回放/checkpoint 使用），不回灌回合计数器；
   // 续跑回合仍从 0 起，历史由 startMessages 承载，避免绝对回合阈值（toolClearTurn / turn%3 / turn%5）前移。
@@ -1814,7 +2043,7 @@ export async function runAgentJob({ job, run, publish, signal, onProgress, check
     }
   }
 
-  if (recovering) checkPromptBudget(agent, chargedTokens(priorEvents));
+  if (recovering) await checkPromptBudget(agent, chargedTokens(priorEvents));
 
   // 崩溃边界：若已有日志且存疑，走控制平面策略
   {
@@ -1855,6 +2084,7 @@ export async function runAgentJob({ job, run, publish, signal, onProgress, check
     payload: {
       projectId,
       idempotencyKey,
+      ...(job.payload?.nested ? {processId:process.pid,controlRunId:job.payload.controlRunId} : {}),
       ...(knowledge ? {roleVersion:knowledge.version, instructions:knowledge.instructions} : {}),
     },
   });
@@ -1877,7 +2107,8 @@ export async function runAgentJob({ job, run, publish, signal, onProgress, check
 
   reportProgress(20, "圣经注入 / 生命周期");
   await checkAdmission?.();
-  const lifecyclePre = await runLifecycleHooks({
+  const lifecyclePre = revalidation ? {pre:null,post:null} : await runLifecycleHooks({
+    retainedRecovery,
     agentId: agent.id,
     projectId,
     jobId: job.id,
@@ -1887,6 +2118,8 @@ export async function runAgentJob({ job, run, publish, signal, onProgress, check
 
   const critic=criticAgents.has(agent.id) ? await freezeCritic(api,projectId,runId,input,{steps:remoteSteps,agentId:agent.id}) : null;
   const tools = createWritingTools({
+    delegationRetry,
+    retainedRecovery,
     signal, checkAdmission,
     critic,
     maxMainSettings: input.max_main_settings,
@@ -1951,9 +2184,13 @@ export async function runAgentJob({ job, run, publish, signal, onProgress, check
       };
       const recordOutcomes = async withheld => {
         for (const child of outcomes) {
+          const {usable,...evidence} = childOutcomeEvidence(child);
           await persistEvent(sessionStore, {type:"subagent", runId, agentId:agent.id,
             payload:{spawning_run_id:runId, spawned_run_id:child.runId, parentSteerRevision:revision,
-              status:child.status, ...(withheld ? {withheld:true} : {}),
+              branchId:child.branchId,delegationId:child.delegationId,inputIndex:child.inputIndex,attempt:child.attempt,task:child.task,agent_id:child.agentId,outputVersions:child.outputVersions,
+              retryAdmissionId:child.retryAdmissionId,retryOfChildRunId:child.retryOfChildRunId,sourceCallId:child.sourceCallId,
+              ...evidence,
+              ...(withheld ? {withheld:true} : {}),
               descendant_run_ids:child.descendantRunIds || [], artifact_ids:child.artifactIds || []}});
         }
       };
@@ -1975,41 +2212,52 @@ export async function runAgentJob({ job, run, publish, signal, onProgress, check
             }
           }
           if (rejection) {
-            if (!stale && outcomes.length && (input.steerRevision ?? null) === revision) childFailed = true;
+            if (!stale && outcomes.some(child => child.required !== false) && (input.steerRevision ?? null) === revision) childFailed = true;
             throw rejection;
           }
           for (const child of outcomes) {
-            if (child.status !== "succeeded") childFailed = true;
-            else {
+            if (!childOutcomeEvidence(child).usable) {
+              if (child.required !== false) childFailed = true;
+              else optionalChildFailures.set(child.runId, {runId:child.runId, status:child.status, exitReason:child.exitReason, errorCode:child.errorCode});
+            } else {
               provenDescendantRunIds.add(child.runId);
               for (const id of child.descendantRunIds || []) provenDescendantRunIds.add(id);
+              for (const id of child.artifactIds || []) {
+                const version=child.outputVersions?.[id];
+                if (Number.isSafeInteger(version) && version>0) descendantArtifactVersions.set(id,version);
+              }
             }
           }
         },
       };
     },
-    spawnNested: async ({ role, delegation, agentId: childId, artifactIds, genderPath, task, depth: d, maxTurns, toolsAllowlist: childTools, securityMode: childSec }) => {
+    spawnNested: async ({ role, required = true, delegation, branchId, delegationId, inputIndex, sourceCallId, retryAdmissionId, retryOfChildRunId, agentId: childId, artifactIds, genderPath, task, depth: d, maxTurns, toolsAllowlist: childTools, securityMode: childSec }) => {
       if (!childId) {
         throw new Error("subagent 缺少 agentId（请指定 role 映射或 agentId）");
       }
       const checkChildAdmission = delegation.check;
       await checkChildAdmission();
+      const dispatched = retryAdmissionId && remoteSteps.findLast(s=>s.kind==='subagent' && s.payload?.phase==='admitted' && s.payload.retryAdmissionId===retryAdmissionId);
+      const identity = {branchId,delegationId,inputIndex,sourceCallId,retryAdmissionId,retryOfChildRunId,
+        controlLeaseVersion:job.leaseVersion,attempt:dispatched?.payload.attempt || nextBranchAttempt(branchId),task,agentId:childId};
       let child = await runNestedAgentJob({
+        resumeRunId:dispatched?.payload.spawned_run_id,
         checkAdmission: checkChildAdmission,
         subagentRole: role,
         agentId: childId,
         projectId,
-        input: { task, ...(delegation.references ? {delegatedReferences:delegation.references} : {}), format: input.format || "manju", ...(criticAgents.has(childId) && artifactIds ? {artifactIds,gender_path:genderPath ?? input.gender_path} : {}) },
+        input: { task, ...(delegationRetry?.retainedArtifactVersions && Object.keys(delegationRetry.retainedArtifactVersions).length ? {branchRecovery:{admissionId:delegationRetry.admissionId}} : {}), ...(delegation.references ? {delegatedReferences:delegation.references} : {}), format: input.format || "manju", ...(criticAgents.has(childId) && artifactIds ? {artifactIds,gender_path:genderPath ?? input.gender_path} : {}) },
         depth: d,
         maxTurns,
         toolsAllowlist: childTools,
         parentRunId: runId,
         controlRunId: sessionStore?.controlRunId || runId,
         controlJobId: sessionStore?.controlJobId || job.id,
-        admitChild: childRun => {
+        controlLeaseVersion: job.leaseVersion,
+        admitChild: (childRun, binding) => {
           hasChildHistory = true;
           return persistEvent(sessionStore, {type:"subagent", runId, agentId:agent.id,
-            payload:{phase:"admitted", parentSteerRevision:delegation.revision, spawning_run_id:runId, spawned_run_id:childRun, agent_id:childId}});
+            payload:{phase:"admitted", ...identity, inputHash:binding.inputHash, required, parentSteerRevision:delegation.revision, spawning_run_id:runId, spawned_run_id:childRun, agent_id:childId}});
         },
         securityMode: childSec || harness.securityMode,
         publish,
@@ -2022,10 +2270,12 @@ export async function runAgentJob({ job, run, publish, signal, onProgress, check
             payload => persistRunStep(api, sessionStore?.controlRunId || runId, { type: "run_end",
               payload: { ...payload, parent_run_id: runId } }, childId, sessionStore?.controlJobId || job.id));
         } catch (error) {
-          childFailed = true;
+          if (required) childFailed = true;
+          delegation.outcomes.push({...child, ...identity, required, status:"failed", exitReason:"child_terminal_unverified"});
           throw error;
         }
       }
+      child = {...child, ...identity, required};
       delegation.outcomes.push(child);
       await checkChildAdmission();
       return child;
@@ -2134,6 +2384,57 @@ export async function runAgentJob({ job, run, publish, signal, onProgress, check
       () => "## Compacted Context\n依据已完成的执行回执重建；阶段批准与当前任务以控制面及真实用户指令为准。").messages;
   }
 
+  if (delegationRetry) {
+    await checkAdmission?.();
+    const artifacts = await api.listArtifacts(projectId);
+    assertRetryPins(delegationRetry,artifacts,projectId);
+    const before = Math.max(0,...remoteSteps.map(s=>s.seq || 0));
+    const invoke = async (name,args,suffix) => {
+      const tool = (tools._allGated || tools).find(t=>t.name===name);
+      if (!tool || !tools._callableSet.has(name)) throw Object.assign(new Error('Branch retry tool permission changed'),{code:'BRANCH_RETRY_INVALID'});
+      const validated = validateArgs(args,tool.parameters);
+      if (!validated.ok) throw Object.assign(new Error('Original branch arguments no longer satisfy the tool contract'),{code:'BRANCH_RETRY_INVALID'});
+      const id = suffix ? `${delegationRetry.executionCallId}:${suffix}` : delegationRetry.executionCallId;
+      const turn_id = id;
+      await persistEvent(sessionStore,{type:'tool_call',runId,agentId:agent.id,payload:{id,name,args:validated.args,turn_id,event_id:id+':call'}});
+      const output = await tool.execute(id,validated.args);
+      const result = output.content?.map(c=>c.text || '').join('\n') || JSON.stringify(output);
+      await persistEvent(sessionStore,{type:'tool_result',runId,agentId:agent.id,payload:{id,name,result,status:'done',turn_id,
+        sourceCallId:delegationRetry.sourceCallId,event_id:id+':result'}});
+      return output;
+    };
+    if (exactResume?.requiresVerification) {
+      await invoke('artifact_list',{},'inspection');
+      await persistEvent(sessionStore,{type:'recovery',runId,agentId:agent.id,payload:{action:'inspection_verified',event_id:delegationRetry.executionCallId+':inspection'}});
+      exactResume.requiresVerification = false;
+    }
+    const dispatched = remoteSteps.findLast(s=>s.kind==='subagent' && s.payload?.phase==='admitted' && s.payload.retryAdmissionId===delegationRetry.admissionId);
+    const accepted = dispatched && remoteSteps.some(s=>s.kind==='subagent' && s.payload?.spawned_run_id===dispatched.payload.spawned_run_id && s.payload.status);
+    if (!accepted) {
+      delegationRetry.active = true;
+      try { await invoke('subagent_spawn',delegationRetry.args); }
+      finally { delegationRetry.active = false; }
+    }
+    const fresh = await api.getRunReplay(runId);
+    if (!Array.isArray(fresh?.steps)) throw Object.assign(new Error('Cannot confirm branch retry outcome'),{code:'RUN_STEP_PERSIST_FAILED'});
+    const current = currentChildOutcomes(fresh.steps,runId,input.steerRevision);
+    childFailed = current.some(({outcome})=>outcome.required !== false && failedChild(outcome));
+    optionalChildFailures.clear();
+    for (const {child,outcome} of current) if (outcome.required === false && failedChild(outcome)) optionalChildFailures.set(child,{runId:child,...outcome});
+    provenDescendantRunIds.clear();
+    for (const id of successfulDescendantRunIds(fresh.steps,runId,input.steerRevision)) provenDescendantRunIds.add(id);
+    assertDescendantContracts(fresh.steps,provenDescendantRunIds);
+    descendantArtifactVersions.clear();
+    for (const [id,version] of successfulDescendantArtifactVersions(fresh.steps,runId,input.steerRevision)) descendantArtifactVersions.set(id,version);
+    if (exactResume) exactResume.messages.push(...messagesFromSteps(fresh.steps.filter(s=>(s.seq || 0)>before)).messages);
+    for (const name of [...tools._callableSet]) if (getCatalogEntry(name)?.risk==='write' || sideEffectOfTool(name)!=='none') {
+      tools._callableSet.delete(name);
+      tools._searchableSet?.delete(name);
+    }
+    await persistEvent(sessionStore,{type:'recovery',runId,agentId:agent.id,payload:{action:'selected_branch_retried',
+      branchId:delegationRetry.branchId,admissionId:delegationRetry.admissionId}});
+  }
+
   // 人工偏好好坏例（由前端从 GET /eval/exemplars 取得并随运行输入传入；项目开关在后端判定）
   const exemplarText =
     input?.exemplars && typeof input.exemplars === "object" && typeof input.exemplars.text === "string"
@@ -2142,6 +2443,8 @@ export async function runAgentJob({ job, run, publish, signal, onProgress, check
 
   // 重试续跑提示：attempts>0 时把已存在的产物数量注入提示，避免模型每次从零重做。
   let resumeHint = "";
+  if (delegationRetry) resumeHint = '\n【作者定向重试】本轮只执行作者选定的失败分支，其他成功分支已保留。请核对新结果并完成验收，不要重新委派其他分支。';
+  if (retainedRecovery) resumeHint += '\n【作者确认的候选恢复】原任务已有候选，禁止重新生成。先用 artifact_list 核对以下 ID 与版本，内容缺口只用 artifact_update(expectedVersion) 修订原 ID；已有内容合格时直接重新运行本岗位必需门禁和 done_check。候选和创建者：'+JSON.stringify({versions:retainedRecovery.versions,owners:retainedRecovery.owners});
   if ((job?.attempts || 0) > 0 && agent.doneContract?.length) {
     try {
       const counts = await gatherArtifactCounts(projectId, completionScope);
@@ -2151,7 +2454,7 @@ export async function runAgentJob({ job, run, publish, signal, onProgress, check
         )
         .filter(Boolean);
       if (bits.length) {
-        resumeHint = `\n【重试续跑】这是第 ${job.attempts} 次尝试。项目现有产物：${bits.join("，")}。请先 artifact_list 核对，只补齐缺口，不要重新生成已存在的部分。`;
+        resumeHint += `\n【重试续跑】这是第 ${job.attempts} 次尝试。项目现有产物：${bits.join("，")}。请先 artifact_list 核对，只补齐缺口，不要重新生成已存在的部分。`;
       }
     } catch {
       /* 忽略 */
@@ -2181,7 +2484,7 @@ export async function runAgentJob({ job, run, publish, signal, onProgress, check
       : agent.id === "topic.genre_trim" ? genreReportInstruction(runId)
       : proactive ? "根据用户指定的范围和项目现有产物，只用 checklist_open 提交待批准的任务提案。提案说明缺口和批准后由哪个 Agent 执行的任务。"
       : agent.id === "qc.bible_guard" ? "用 memory_get 读取任务指定的原注入包路径，以当前 hash 作为 expectedHash，用 memory_write 写回原路径。核实写入成功后运行 GraphConsistency，通过后调用 done_check。"
-      : critic ? "评审频别："+critic.genderPath+"。"+critic.guidance+"冻结的父版本："+JSON.stringify(critic.versions) : "请完成任务：创建候选产物，并调用 gate_run / done_check。字数衰减 fail 时禁止继续入队下一集。",
+      : critic ? "评审频别："+critic.genderPath+"。"+critic.guidance+"冻结的父版本："+JSON.stringify(critic.versions) : taskCompletionInstruction(agent,retainedRecovery),
     scout ? "" : proactive ? "提案保存后调用 gate_run({name:\"HumanConfirm\"})。门禁保持待用户确认，由系统交接已保存的提案。"
       : "结束条件：done_check.ok === true（由确定性门判定，不可空口完成）。",
   ]
@@ -2242,6 +2545,7 @@ export async function runAgentJob({ job, run, publish, signal, onProgress, check
     lengthRevision, editorial,
     nested: Boolean(job.payload?.nested), scout,
     requireRecoveryInspection: Boolean(exactResume?.requiresVerification),
+    ...((delegationRetry || agent.maxOutputTokens) ? {maxOutputTokens:delegationRetry ? 2048 : agent.maxOutputTokens} : {}),
     completionScope,
   });
   engine = r.engine;
@@ -2249,7 +2553,8 @@ export async function runAgentJob({ job, run, publish, signal, onProgress, check
 
   reportProgress(90, "门禁校验 / 收尾");
   await checkAdmission?.();
-  const measuredPost = await runPostLifecycleHooks({
+  const measuredPost = revalidation ? null : await runPostLifecycleHooks({
+    retainedRecovery,
     runId,
     agentId: agent.id,
     projectId,
@@ -2277,7 +2582,7 @@ export async function runAgentJob({ job, run, publish, signal, onProgress, check
   }
 
   await checkAdmission?.();
-  const rlResult = scout ? undefined : await maybeScoreAndExportTrajectory({
+  const rlResult = scout || revalidation ? undefined : await maybeScoreAndExportTrajectory({
     projectId,
     runId,
     agentId: agent.id,
@@ -2293,8 +2598,8 @@ export async function runAgentJob({ job, run, publish, signal, onProgress, check
 
   const finalArtifacts = knowledge ? await completionScope.knowledgeReports() : await api.listArtifacts(projectId);
   await tools._recheckKnowledgeSchema?.(finalArtifacts);
-  const lifecyclePost = finalBodyLifecycle(measuredPost, finalArtifacts, { projectId, runId, agentId: agent.id, input });
-  const finalGateEvidence = finalBodyGateEvidence(loopMeta.gateEvidence, lifecyclePost, finalArtifacts, { runId, projectId });
+  const lifecyclePost = finalBodyLifecycle(measuredPost, finalArtifacts, { projectId, runId, agentId: agent.id, input,retainedRecovery });
+  const finalGateEvidence = finalBodyGateEvidence(loopMeta.gateEvidence, lifecyclePost, finalArtifacts, { runId, projectId,retainedRecovery });
   const postGates = [
     ...(lifecyclePost?.decay ? [lifecyclePost.decay] : []),
     ...(lifecyclePost?.graphSync?.gate ? [lifecyclePost.graphSync.gate] : []),
@@ -2306,10 +2611,10 @@ export async function runAgentJob({ job, run, publish, signal, onProgress, check
   const hasContract = Array.isArray(agent.doneContract) && agent.doneContract.length > 0;
   // Recovered writes still need the actual done_check tool to verify this attempt.
   await workingContext.recheckCarriedWrite?.();
-  const terminalContract = critic?.recovered || workingContext.usedCarry
+  const terminalContract = critic?.recovered || workingContext.usedCarry || retainedRecovery || revalidation
     ? [...agent.doneContract, {type:"tool_success", tool:"done_check"}] : agent.doneContract;
   // Recheck both loop success and turn exhaustion against the receipt's delivery snapshot.
-  if ((harness.enforceDoneContract || critic?.recovered || workingContext.usedCarry) && hasContract && loopMeta.exitReason !== "done_contract_exhausted") {
+  if ((harness.enforceDoneContract || critic?.recovered || workingContext.usedCarry || retainedRecovery) && hasContract && loopMeta.exitReason !== "done_contract_exhausted") {
     const ev = evaluateDoneContract(terminalContract, {
       artifactCounts: countCompletionArtifacts(verifiedFinal),
       gateById: finalGateEvidence,
@@ -2322,7 +2627,7 @@ export async function runAgentJob({ job, run, publish, signal, onProgress, check
         publish({ type: "token", text: "\n[gate] 回合耗尽但产物与门禁证据已满足 Done Contract → 判定成功\n" });
       }
       loopMeta.exitReason = "done_contract_pass";
-    } else if (loopMeta.exitReason === "done_contract_pass" || critic?.recovered || workingContext.usedCarry) {
+    } else if (loopMeta.exitReason === "done_contract_pass" || critic?.recovered || workingContext.usedCarry || retainedRecovery) {
       allGates.push(...ev.failed);
       publish({ type: "gates", phase: "done_final", gates: ev.checks, ok: false });
       loopMeta.exitReason = "done_contract_exhausted";
@@ -2334,7 +2639,7 @@ export async function runAgentJob({ job, run, publish, signal, onProgress, check
   }
   if (scout && !loopMeta.report) loopMeta.exitReason = "done_contract_exhausted";
   if (completionScope.verifiedReports && verifiedFinal.length < 4) loopMeta.exitReason = "done_contract_exhausted";
-  if (typedRole(agent.id) && !verifiedFinal.some(a => a.createdByRunId === runId && !roleOutputError(agent.id, a.type, a.bodyJson, true))) loopMeta.exitReason = "done_contract_exhausted";
+  if (typedRole(agent.id) && !verifiedFinal.some(a => (a.createdByRunId === runId || ownsRetainedCandidate(retainedRecovery,a)) && !roleOutputError(agent.id, a.type, a.bodyJson, true))) loopMeta.exitReason = "done_contract_exhausted";
   const artifactIds = verifiedFinal.map(a => a.id);
   // Gate 说了算：带 Done Contract 的 Agent 若未通过（含 max_turns/model_stop 未交收据），
   // run 必须判 failed，禁止「跑满回合没交付」被当成成功。
@@ -2356,6 +2661,10 @@ export async function runAgentJob({ job, run, publish, signal, onProgress, check
   const status = hardFail ? "failed" : "succeeded";
 
   if (childFailed) loopMeta.exitReason = "subagent_failed";
+  await recheckDescendants();
+  const finalSkill = knowledge ? skill : currentAgentSkill(agent);
+  assertAcceptance(initialAcceptance,agent,finalSkill,acceptanceEnforcement);
+  const receiptAcceptance=captureAcceptance(agent,finalSkill,skillReadVersions([...remoteEvents,...sessionEvents]),acceptanceEnforcement);
   const receipt = buildReceipt({
     runId,
     agentId: agent.id,
@@ -2370,7 +2679,9 @@ export async function runAgentJob({ job, run, publish, signal, onProgress, check
     doneContractOk: doneOk,
     input,
     doneContract: agent.doneContract,
-    notes: `${completionScope.dispatchReceipt ? "正文已排队，待子任务执行及人工 QA。 " + JSON.stringify(completionScope.dispatchReceipt) + " " : ""}${loopMeta.exitReason === "pending_human_ack" ? "清单已保存，等待人工确认。 " : ""}exit=${loopMeta.exitReason}; repair=${loopMeta.repairRound}; hardStop=${Boolean(lifecyclePost?.hardStop)}; metrics=${JSON.stringify(loopMeta.metrics || {})}`,
+    acceptance:receiptAcceptance,
+    apiAcceptance:currentApiAcceptance().proof,
+    notes: `${optionalChildFailures.size ? "可选子任务未完成，已保留本次有效交付；失败分支：" + JSON.stringify([...optionalChildFailures.values()]) + "。 " : ""}${completionScope.dispatchReceipt ? "正文已排队，待子任务执行及人工 QA。 " + JSON.stringify(completionScope.dispatchReceipt) + " " : ""}${loopMeta.exitReason === "pending_human_ack" ? "清单已保存，等待人工确认。 " : ""}exit=${loopMeta.exitReason}; repair=${loopMeta.repairRound}; hardStop=${Boolean(lifecyclePost?.hardStop)}; metrics=${JSON.stringify(loopMeta.metrics || {})}`,
   });
 
   if (status === "succeeded") {
@@ -2391,6 +2702,16 @@ export async function runAgentJob({ job, run, publish, signal, onProgress, check
   }
 
   const outputVersions = writtenVersions([...remoteEvents, ...sessionEvents], runId, projectId, artifactIds);
+  for (const art of verifiedFinal) {
+    if (completionScope.reuseArtifactVersions?.[art.id]===art.version) outputVersions[art.id]=art.version;
+  }
+  if (aggregateChildren) for (const art of verifiedFinal) {
+    if (descendantArtifactVersions.get(art.id)===art.version) outputVersions[art.id]=art.version;
+  }
+  if (retainedRecovery) for (const art of verifiedFinal) {
+    if (!ownsRetainedCandidate(retainedRecovery,art)) throw Object.assign(new Error('Saved candidate changed before delivery'),{code:'SUBAGENT_OUTPUT_STALE'});
+    outputVersions[art.id]=art.version;
+  }
   if (critic) {
     const reviewed = critic.writtenVersions();
     for (const art of finalArtifacts) {
@@ -2403,6 +2724,7 @@ export async function runAgentJob({ job, run, publish, signal, onProgress, check
     ...(status === "succeeded" ? workingContext.bibleTerminalDependency : {}),
     status,
     descendantRunIds: [...provenDescendantRunIds],
+    ...(optionalChildFailures.size ? {optionalChildFailures:[...optionalChildFailures.values()]} : {}),
     engine,
     gates: allGates,
     handoff: receipt.handoff,
@@ -2414,13 +2736,16 @@ export async function runAgentJob({ job, run, publish, signal, onProgress, check
     lifecycle: lifecyclePost,
     exitReason: loopMeta.exitReason,
   };
+  if(status==='succeeded')await recheckCachedAcceptance(terminalResult);
   await persistEvent(sessionStore, {
     type: "receipt",
     runId,
     agentId: agent.id,
     payload: {
       receiptId: receiptIdFor(runId),
+      ...(job.payload?.nested ? {event_id:`${runId}:receipt`} : {}),
       attestation: receipt.attestation,
+      ...(job.payload?.nested ? {nestedTerminalResult:terminalResult} : {}),
       ...(status === "succeeded" && job.leaseVersion != null && !job.payload?.nested
         ? { jobId: job.id, leaseVersion: job.leaseVersion, terminalResult } : {}),
       status,

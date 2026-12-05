@@ -235,9 +235,10 @@ async def test_personal_agent_file_tools_preserve_stale_hash_guard(context_clien
     from app.models import Conversation
     from app.routers.personal_agent import _execute_supervisor_tool
     _, session = context_client
-    path = '/memories/user/guarded.md'
+    path = '/memories/user/shared/guarded.md'
     vfs.write(session,path,'原文',actor='user')
-    text, _ = await _execute_supervisor_tool(tool, {'path':path,'expected_hash':'stale',**args}, session, Conversation(user_id='test'))
+    owner=session.get(MemoryFile,path).user_id
+    text, _ = await _execute_supervisor_tool(tool, {'path':path,'expected_hash':'stale',**args}, session, Conversation(user_id=owner))
     assert '失败' in text
     assert vfs.read(session,path)['raw'] == '原文'
 
@@ -409,3 +410,91 @@ async def test_meta_chat_correlates_direct_user_bubble_without_paid_call(context
         pass
     user=session.exec(select(Message).where(Message.conversation_id=='meta-correlated',Message.role=='user')).one()
     assert user.actions[0]['payloads'][0]['clientMessageId']=='client-meta'
+
+@pytest.mark.parametrize('kind,source,revocation', [
+    ('kb_doc','doc','delete_doc'), ('report','r','delete_doc'),
+    ('kb_doc','doc','foreign_owner'), ('report','r','foreign_owner'),
+    ('report','r','delete_report'),
+])
+def test_kb_snapshot_replay_rechecks_live_source_authority(context_client,kind,source,revocation):
+    client,session=context_client
+    ref=resolve(client,kind=kind,sourceId=source).json()['refs'][0]
+    doc=session.get(KnowledgeDoc,'doc')
+    if revocation=='delete_doc':session.delete(doc)
+    elif revocation=='foreign_owner':doc.user_id='other-owner';session.add(doc)
+    else:session.delete(session.get(AnalysisReport,'r'))
+    session.commit()
+    response=resolve(client,**ref)
+    assert response.status_code==404,response.text
+    assert ref['quote'] not in response.text
+    # Historical snapshots remain immutable; access is revoked at delivery.
+    assert session.get(MemoryFile,'/memories/context_refs/'+ref['snapshotId']+'.json').frozen
+
+@pytest.mark.parametrize('kind,source,revocation', [
+    ('kb_doc','doc','delete_doc'),('kb_doc','doc','foreign_owner'),
+    ('report','r','delete_report'),('report','r','delete_doc'),
+])
+def test_history_rechecks_kb_evidence_before_quoting_or_compacting(context_client,kind,source,revocation):
+    from app.models import Conversation,Message
+    from app.routers import personal_agent as pa
+    client,session=context_client
+    ref=resolve(client,kind=kind,sourceId=source).json()['refs'][0]
+    draft=resolve(client,kind='draft',sourceId='scratch',draftText='仍有效的草稿').json()['refs'][0]
+    session.add(Conversation(id='revoke-chat',user_id='00000000-0000-4000-8000-000000000001',title='引用撤销'))
+    message=Message(conversation_id='revoke-chat',content='请分析选中文字',evidence=[{'kind':'context_ref','ref':ref},{'kind':'context_ref','ref':draft}])
+    session.add(message);session.commit()
+    assert ref['quote'] in pa._load_history(session,'revoke-chat')[0]['content']
+    if revocation=='delete_doc':session.delete(session.get(KnowledgeDoc,'doc'))
+    elif revocation=='delete_report':session.delete(session.get(AnalysisReport,'r'))
+    else:
+        doc=session.get(KnowledgeDoc,'doc');doc.user_id='other';session.add(doc)
+    session.commit()
+    history=pa._load_history(session,'revoke-chat')
+    assert ref['quote'] not in history[0]['content']
+    assert '仍有效的草稿' in history[0]['content'] and '已撤销' in history[0]['content']
+    assert ref['id'] not in str(history[0].note)
+    # Force compaction of that user turn; no old quote/provenance is reintroduced.
+    history.extend([{'role':'user','content':'后续提问'}]*4)
+    compact=pa._compact_history(history,trigger_chars=1,keep_tail=1)
+    assert ref['quote'] not in str(compact) and ref['id'] not in str(compact)
+    session.refresh(message)
+    assert message.evidence[0]['ref']==ref
+
+
+def test_current_turn_reference_delivery_rechecks_midturn_revocation(context_client):
+    from app.context_refs import reference_turn,current_turn_refs,include_turn_refs
+    client,session=context_client
+    ref=resolve(client,kind='kb_doc',sourceId='doc').json()['refs'][0]
+    with reference_turn('turn',None,session=session,owner='00000000-0000-4000-8000-000000000001'):
+        include_turn_refs('turn',[ref]);assert current_turn_refs('turn')==[ref]
+        session.delete(session.get(KnowledgeDoc,'doc'));session.commit()
+        assert current_turn_refs('turn')==[]
+
+
+def test_live_filter_batches_metadata_and_never_reopens_source(context_client,monkeypatch):
+    from app.context_refs import live_context_refs
+    from sqlalchemy import event
+    client,session=context_client
+    ref=resolve(client,kind='kb_doc',sourceId='doc').json()['refs'][0]
+    def unexpected(*args,**kwargs):raise AssertionError('live authorization must not reopen full source')
+    monkeypatch.setattr('app.routers.kb._doc_text',unexpected)
+    def bindings(conn,cursor,statement,parameters,context,executemany):
+        if statement.lstrip().upper().startswith('SELECT'):counts.append(len(parameters))
+    counts=[];bind=session.get_bind();event.listen(bind,'before_cursor_execute',bindings)
+    try:
+        refs=[ref]+[{'id':str(i),'kind':'kb_doc','sourceId':'missing-'+str(i)} for i in range(1200)]
+        assert live_context_refs(session,refs)==[ref]
+        assert counts and max(counts)<=401
+    finally:event.remove(bind,'before_cursor_execute',bindings)
+
+
+def test_live_turn_uses_explicit_owner_and_preserves_unrelated_refs(context_client):
+    from app.context_refs import reference_turn,current_turn_refs,include_turn_refs
+    client,session=context_client
+    ref=resolve(client,kind='kb_doc',sourceId='doc').json()['refs'][0]
+    draft=resolve(client,kind='draft',sourceId='personal',draftText='保留草稿').json()['refs'][0]
+    doc=session.get(KnowledgeDoc,'doc');doc.user_id='explicit-owner';session.add(doc);session.commit()
+    with reference_turn('owned-turn',None,session=session,owner='explicit-owner'):
+        include_turn_refs('owned-turn',[ref,draft]);assert current_turn_refs('owned-turn')==[ref,draft]
+        doc.user_id='revoked-owner';session.add(doc);session.commit()
+        assert current_turn_refs('owned-turn')==[draft]

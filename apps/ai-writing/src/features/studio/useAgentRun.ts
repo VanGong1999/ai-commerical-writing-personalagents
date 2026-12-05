@@ -1,3 +1,4 @@
+import { appendJobText, isJobReplayReset } from "../../api/jobText";
 import { useCallback, useRef, useState } from "react";
 import { api } from "../../api/client";
 import { runAgentFeedback, type RunAgentFeedbackOptions } from "./runAgentFeedback";
@@ -40,6 +41,11 @@ export function useAgentRun(projectId: string | undefined, agentId: string) {
           signal: ac.signal,
           onEvent: (ev) => {
             opts?.onEvent?.(ev);
+            if (isJobReplayReset(ev)) {
+              setText(previous => appendJobText(previous, ev));
+              setError(null);
+              return;
+            }
             if (ev.jobId) setJobId(ev.jobId);
             const run = ev.run as { jobId?: string | null } | undefined;
             if (run?.jobId) setJobId(run.jobId ?? undefined);
@@ -47,7 +53,7 @@ export function useAgentRun(projectId: string | undefined, agentId: string) {
               (typeof ev.token === "string" && ev.token) ||
               (typeof ev.text === "string" && ev.text) ||
               "";
-            if (token) setText((t) => t + token);
+            if (token) setText(t => appendJobText(t, ev));
             else if (ev.type === "status") {
               setText((t) => t || `入队 ${agentId} · ${ev.status ?? "queued"}\n`);
             }

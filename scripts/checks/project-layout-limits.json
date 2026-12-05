@@ -1,0 +1,114 @@
+{
+  "apps/ai-writing/src/features/studio/DeepMethodPanels.tsx": {
+    "maxLines": 1601,
+    "reason": "Existing cohesive module or legacy large file; do not grow during cleanup, split before adding behavior."
+  },
+  "apps/ai-writing/src/features/studio/ManjuPanels.tsx": {
+    "maxLines": 1606,
+    "reason": "Existing cohesive module or legacy large file; do not grow during cleanup, split before adding behavior."
+  },
+  "apps/ai-writing/src/features/studio/NinesLesson11Panels.tsx": {
+    "maxLines": 1180,
+    "reason": "Existing cohesive module or legacy large file; do not grow during cleanup, split before adding behavior."
+  },
+  "apps/ai-writing/src/features/studio/NinesLesson14Panels.tsx": {
+    "maxLines": 1216,
+    "reason": "Existing cohesive module or legacy large file; do not grow during cleanup, split before adding behavior."
+  },
+  "apps/ai-writing/src/features/studio/NinesLesson3Panels.tsx": {
+    "maxLines": 1538,
+    "reason": "Existing cohesive module or legacy large file; do not grow during cleanup, split before adding behavior."
+  },
+  "apps/ai-writing/src/features/studio/NinesLesson4Panels.tsx": {
+    "maxLines": 1342,
+    "reason": "Existing cohesive module or legacy large file; do not grow during cleanup, split before adding behavior."
+  },
+  "apps/ai-writing/src/features/studio/NinesLesson5Panels.tsx": {
+    "maxLines": 1493,
+    "reason": "Existing cohesive module or legacy large file; do not grow during cleanup, split before adding behavior."
+  },
+  "apps/ai-writing/src/features/studio/NinesLesson6Panels.tsx": {
+    "maxLines": 1598,
+    "reason": "Existing cohesive module or legacy large file; do not grow during cleanup, split before adding behavior."
+  },
+  "apps/ai-writing/src/features/studio/NinesLesson8Panels.tsx": {
+    "maxLines": 1433,
+    "reason": "Existing cohesive module or legacy large file; do not grow during cleanup, split before adding behavior."
+  },
+  "apps/ai-writing/src/features/studio/StudioPage.tsx": {
+    "maxLines": 1590,
+    "reason": "Existing cohesive module or legacy large file; do not grow during cleanup, split before adding behavior."
+  },
+  "packages/agent-runtime/src/gates.extended.ts": {
+    "maxLines": 1248,
+    "reason": "Existing cohesive module or legacy large file; do not grow during cleanup, split before adding behavior."
+  },
+  "packages/agent-runtime/src/registry.ts": {
+    "maxLines": 2055,
+    "reason": "Existing cohesive module or legacy large file; do not grow during cleanup, split before adding behavior."
+  },
+  "packages/domain/src/nines-workflow.test.ts": {
+    "maxLines": 2345,
+    "reason": "Existing cohesive module or legacy large file; do not grow during cleanup, split before adding behavior."
+  },
+  "services/agent-worker/src/runSession.js": {
+    "maxLines": 2798,
+    "reason": "Existing cohesive module or legacy large file; do not grow during cleanup, split before adding behavior."
+  },
+  "services/api/app/bot_runtime.py": {
+    "maxLines": 1867,
+    "reason": "Existing cohesive module or legacy large file; do not grow during cleanup, split before adding behavior."
+  },
+  "services/api/app/models.py": {
+    "maxLines": 1092,
+    "reason": "Existing cohesive module or legacy large file; do not grow during cleanup, split before adding behavior."
+  },
+  "services/api/app/ontology/runtime.py": {
+    "maxLines": 1032,
+    "reason": "Existing cohesive module or legacy large file; do not grow during cleanup, split before adding behavior."
+  },
+  "services/api/app/pipeline_checkpoint.py": {
+    "maxLines": 1807,
+    "reason": "Existing cohesive module or legacy large file; do not grow during cleanup, split before adding behavior."
+  },
+  "services/api/app/routers/agents_catalog.py": {
+    "maxLines": 1561,
+    "reason": "Existing cohesive module or legacy large file; do not grow during cleanup, split before adding behavior."
+  },
+  "services/api/app/routers/assistant.py": {
+    "maxLines": 1110,
+    "reason": "Existing cohesive module or legacy large file; do not grow during cleanup, split before adding behavior."
+  },
+  "services/api/app/routers/eval.py": {
+    "maxLines": 1167,
+    "reason": "Existing cohesive module or legacy large file; do not grow during cleanup, split before adding behavior."
+  },
+  "services/api/app/routers/jobs.py": {
+    "maxLines": 2106,
+    "reason": "Existing cohesive module or legacy large file; do not grow during cleanup, split before adding behavior."
+  },
+  "services/api/app/routers/kb.py": {
+    "maxLines": 1420,
+    "reason": "Existing cohesive module or legacy large file; do not grow during cleanup, split before adding behavior."
+  },
+  "services/api/app/routers/misc.py": {
+    "maxLines": 1254,
+    "reason": "Existing cohesive module or legacy large file; do not grow during cleanup, split before adding behavior."
+  },
+  "services/api/app/routers/personal_agent.py": {
+    "maxLines": 1734,
+    "reason": "Existing cohesive module or legacy large file; do not grow during cleanup, split before adding behavior."
+  },
+  "services/api/app/routers/projects.py": {
+    "maxLines": 1515,
+    "reason": "Existing cohesive module or legacy large file; do not grow during cleanup, split before adding behavior."
+  },
+  "services/api/app/schemas.py": {
+    "maxLines": 1059,
+    "reason": "Existing cohesive module or legacy large file; do not grow during cleanup, split before adding behavior."
+  },
+  "services/api/app/task_daemon.py": {
+    "maxLines": 1338,
+    "reason": "Existing cohesive module or legacy large file; do not grow during cleanup, split before adding behavior."
+  }
+}

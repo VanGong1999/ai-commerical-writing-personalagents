@@ -22,6 +22,8 @@ export type CompactionConfig = {
   keepTailTokens?: number;
   /** Exact suffix boundary supplied only for a reconstructed provider history. */
   preserveFrom?: ChatMessage;
+  /** Internal caller proof: keep bounded exact tool packets during micro compaction. */
+  preserveToolResult?: (message: ChatMessage) => boolean;
   /** 保护头部前 N 条 user 消息 */
   keepHeadUserMessages?: number;
   /** 模型有效窗口（上下文长 − 最大输出）；与 triggerRatio 联用，取更早者触发 */
@@ -213,6 +215,17 @@ function filesystemReadObservation(text: string, call: ToolFunction) {
   const path = typeof args?.path === "string" ? args.path : undefined;
   if (call.name === "fs_read") {
     if (!path) return;
+    if (text.trimStart().startsWith("{")) {
+      const page=JSON.parse(text);
+      if (!page || unsuccessfulRead(page) || typeof page.path !== "string" ||
+          typeof page.contentHash !== "string" || page.offsetUnit !== "unicode_codepoint") return;
+      const {content,raw,...metadata}=page;
+      if (page.repeated === true && typeof page.previousToolCallId === "string")
+        return {historical:true,...metadata,requested:args,excerpt:readExcerpt("",1200)};
+      if (typeof content !== "string" || !Number.isSafeInteger(page.charOffset) || !Number.isSafeInteger(page.endCharOffset) ||
+          page.charOffset < 0 || page.endCharOffset < page.charOffset) return;
+      return {historical:true,...metadata,requested:args,excerpt:readExcerpt(content,1200)};
+    }
     const header = /^内容版本 hash=([a-f0-9]{64})(（只读）)?\n/.exec(text);
     const numbered = header ? text.slice(header[0].length) : text;
     const lines = numbered.split("\n");
@@ -245,6 +258,14 @@ function filesystemReadObservation(text: string, call: ToolFunction) {
 
 function memoryPageObservation(page: Record<string, unknown>, call: ToolFunction) {
   const args = JSON.parse(call.arguments || "{}");
+  if (page.offsetUnit === "unicode_codepoint" && typeof page.contentHash === "string" && typeof page.path === "string") {
+    const {content, ...metadata} = page;
+    if (page.repeated === true && typeof page.previousToolCallId === "string")
+      return {historical:true, ...metadata, requested:args, excerpt:readExcerpt("",2300)};
+    if (typeof content !== "string" || !Number.isSafeInteger(page.charOffset) || !Number.isSafeInteger(page.endCharOffset) ||
+        Number(page.charOffset) < 0 || Number(page.endCharOffset) - Number(page.charOffset) !== [...content].length) return;
+    return {historical:true, ...metadata, requested:args, excerpt:readExcerpt(content,2300)};
+  }
   const { path, content, truncated, nextOffset } = page;
   if (typeof args?.path !== "string" || !args.path.trim() || typeof path !== "string" ||
       !path.startsWith("/memories/") || typeof content !== "string" || typeof truncated !== "boolean") return;
@@ -275,10 +296,30 @@ function readObservation(raw: ChatMessage, call?: { name?: string; arguments?: s
   try {
     if (filesystemReads.has(call.name)) return filesystemReadObservation(raw.content, call);
     const memoryPage = memoryPageReads.has(call.name);
-    if (!memoryPage && call.name !== "skill_read" && call.name !== "artifact_list") return;
+    if (!memoryPage && call.name !== "payoff_ledger_read" && call.name !== "skill_read" && call.name !== "artifact_list" && call.name !== "kb_read") return;
     const page = JSON.parse(raw.content);
     if (!page || unsuccessfulRead(page)) return;
+    if(call.name==='kb_read'){
+      if(typeof page.sourceId!=='string' || typeof page.contentHash!=='string' || page.offsetUnit!=='unicode_codepoint' ||
+         !Number.isSafeInteger(page.offset) || !Number.isSafeInteger(page.endCharOffset) || page.offset<0 || page.endCharOffset<page.offset)return;
+      const {text,...metadata}=page;
+      const requested=JSON.parse(call.arguments || '{}');
+      if(page.repeated===true && typeof page.previousToolCallId==='string')return {historical:true,...metadata,requested};
+      if(typeof text!=='string' || [...text].length!==page.endCharOffset-page.offset)return;
+      return {historical:true,...metadata,requested,excerpt:readExcerpt(text,1200)};
+    }
     if (memoryPage) return memoryPageObservation(page, call);
+    if (call.name === "payoff_ledger_read") {
+      if (typeof page.path !== "string" || typeof page.contentHash !== "string") return;
+      const {entries,overdue,...metadata}=page;
+      if (page.repeated === true && typeof page.previousToolCallId === "string") return {historical:true,...metadata};
+      if (!Array.isArray(entries)) return;
+      return {historical:true,...metadata,omittedFromNotes:Math.max(0,entries.length-5),
+        entries:entries.slice(0,5).map((entry:Record<string,unknown>)=>{
+          const {text,...source}=entry;
+          return {...source,excerpt:readExcerpt(String(text || ""),Math.floor(2300/Math.max(1,Math.min(5,entries.length))))};
+        })};
+    }
     if (call.name === "skill_read") {
       if (typeof page.body === "string" && typeof page.relativePath === "string") {
         return { relativePath: page.relativePath, body: readExcerpt(page.body, 1800) };
@@ -409,12 +450,14 @@ function toolEvidence(messages: ChatMessage[]): string {
 export function microCompactToolResults(
   messages: ChatMessage[],
   maxToolChars = 1200,
+  preserve?: (message: ChatMessage) => boolean,
 ): ChatMessage[] {
   let latestAssistant = -1;
   for (let i = messages.length - 1; i >= 0; i--) if (messages[i].role === "assistant") { latestAssistant = i; break; }
   return messages.map((m, index) => {
     if (index >= latestAssistant && latestAssistant >= 0) return m;
     if (m.role !== "tool" || typeof m.content !== "string") return m;
+    if (preserve?.(m)) return m;
     if (m.content.length <= maxToolChars) return m;
     let evidence: unknown;
     try { evidence = evidenceValue(JSON.parse(m.content)); } catch { /* prose output */ }
@@ -457,7 +500,7 @@ function planCompaction(messages: ChatMessage[], cfg: CompactionConfig): Compact
   const boundary = cfg.preserveFrom ? messages.indexOf(cfg.preserveFrom) : -1;
   const prefix = boundary < 0 ? messages : messages.slice(0, boundary);
   const suffix = boundary < 0 ? [] : messages.slice(boundary);
-  const working = microCompactToolResults(prefix);
+  const working = microCompactToolResults(prefix,1200,cfg.preserveToolResult);
 
   const nc: ChatMessage[] = [];
   const compressible: ChatMessage[] = [];
@@ -559,7 +602,7 @@ function finishCompaction(plan: CompactionPlan, summaryText: string): Compaction
     if (observation) observations.set(receipt, observation);
     return receipt;
   });
-  const readNames = new Set(["artifact_list","bible_read","memory_get","memory_search","memory_grep","memory_list","kb_read","kb_search","skill_read","skill_list","tool_search","tool_schema_get","project_get",...filesystemReads]);
+  const readNames = new Set(["artifact_list","bible_read","memory_get","payoff_ledger_read","memory_search","memory_grep","memory_list","kb_read","kb_search","skill_read","skill_list","tool_search","tool_schema_get","project_get",...filesystemReads]);
   const uncertain = (row: Record<string, unknown>) =>
     row.failedRead === true || /"ok":false|"passed":false|"requiresVerification":true|"error":|conflict|mutation_result_unknown|"result":"fail"|"status":"(?:failed|ambiguous|unknown|unknown_after_interrupt)"|\bERROR\b/i.test(JSON.stringify(row.result));
   const reads = allEvidence.filter(row => readNames.has(String(row.name || "")) && !uncertain(row));

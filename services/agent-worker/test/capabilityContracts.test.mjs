@@ -23,7 +23,7 @@ test("disabled bash", () => {
     else process.env.AGENT_BASH_ENABLED = old;
   }
 });
-test("speaker ID parameter", () => assert.match(read("../src/tools.js").split('name: "ab_pingpong_detect"')[1].split("async execute")[0], /稳定.*说话人/));
+test("speaker ID parameter", () => assert.match(read("../src/tools/editorial-checks.js").split('name: "ab_pingpong_detect"')[1].split("async execute")[0], /稳定.*说话人/));
 test("prompt gate", () => assert.match(read(runtime+"skills/ai-collab/prompt-4part/SKILL.md"), /gates: \[PromptLock\]/));
 test("critic update", () => assert.match(read(runtime+"src/registry.ts").split('id: "topic.hook_critic"')[1].split("modelProfile")[0], /artifact_update/));
 test("graph endpoints", () => {

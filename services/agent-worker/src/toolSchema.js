@@ -91,6 +91,11 @@ export function structuredError({
 }
 
 /** TypeBox / 普通 JSON Schema → 发给 provider 的干净 schema */
+function declaredArgumentNames(schema) {
+  return [...Object.keys(schema?.properties || {}),
+    ...['allOf','anyOf','oneOf'].flatMap(key => (schema?.[key] || []).flatMap(declaredArgumentNames))];
+}
+
 export function toProviderSchema(parameters) {
   let schema = parameters || { type: "object", properties: {} };
   try {
@@ -100,8 +105,19 @@ export function toProviderSchema(parameters) {
   }
   // TypeBox 可能带 $id / 符号字段，已 JSON 化
   if (!schema.type) schema.type = "object";
+  const declaredNames = [...new Set(declaredArgumentNames(schema))];
+  const declaredEnvelope = Object.hasOwn(schema,'properties') || declaredNames.length > 0;
   if (schema.type === "object" && !schema.properties) {
-    schema.properties = {};
+    // allOf/oneOf still enforce their original field constraints. At the root
+    // only register their names so additionalProperties can close the envelope.
+    schema.properties = Object.fromEntries(declaredNames.map(name => [name,{}]));
+  }
+  if (schema.type === "object" && declaredEnvelope && schema.additionalProperties === undefined) {
+    // Function arguments are a declared envelope. Do not recursively close
+    // body/inputs/maps, or override an explicitly open root.
+    for (const name of declaredNames) if (!Object.hasOwn(schema.properties,name))
+      Object.defineProperty(schema.properties,name,{value:{},enumerable:true,configurable:true,writable:true});
+    schema.additionalProperties = false;
   }
   // 把 Any / 空 schema 标成宽松 object
   if (schema.anyOf || schema.oneOf) {
@@ -156,8 +172,10 @@ export function coerceArgs(args, schema) {
     }
   }
   // 常见别名
-  if (out.path === undefined && out.filePath) out.path = out.filePath;
-  if (out.path === "." || out.path === "./") out.path = "/";
+  if (Object.hasOwn(props,"path")) {
+    if (out.path === undefined && out.filePath) out.path = out.filePath;
+    if (out.path === "." || out.path === "./") out.path = "/";
+  }
   return out;
 }
 
@@ -195,7 +213,17 @@ function schemaError(value, schema, path = "") {
 
 export function validateArgs(args, schema) {
   if (!schema || typeof schema !== "object") return { ok: true, args };
-  const coerced = coerceArgs(args, toProviderSchema(schema));
+  const contract = toProviderSchema(schema);
+  if (contract.additionalProperties === false && args && typeof args === 'object' && !Array.isArray(args) &&
+      Object.keys(args).some(key => !Object.hasOwn(contract.properties || {},key))) {
+    // Unknown keys themselves may contain manuscript text. Only schema-owned
+    // field names may appear in an error returned to the model or diagnostics.
+    return {ok:false,args,error:{...structuredError({error:'invalid_args',
+      expected:'仅使用工具 parameters 声明的顶层参数',
+      next:'包含未声明的顶层参数；本次未执行。请查阅工具 parameters，删除或更正参数后重发。'}),
+      rule:'additionalProperties'}};
+  }
+  const coerced = coerceArgs(args, contract);
   let field;
   try {
     if (schema[Symbol.for("TypeBox.Kind")]) {

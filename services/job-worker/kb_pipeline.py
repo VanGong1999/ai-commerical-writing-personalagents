@@ -16,7 +16,8 @@ from app.llm_service import chat_completion, resolve_default_model
 from app.models import AnalysisReport, GraphSnapshot, KnowledgeDoc, TropeClip, Job, UsageEvent, new_id
 from app.queue import is_cancelled, publish_job_event
 from app.settings import get_settings
-from app.source_paths import read_source_text
+from app.source_paths import read_source_text, read_source_snapshot, SourceChangedError, FileSnapshot, _signature
+from app.kb_work_scope import SourceFence, KbSourceRevoked, KbSourceBytesChanged, current_fence, guarded_source, fence_for_document
 from kb_retrieval import index_document
 from worker_handlers import JobCancelledError, REPORT_TYPES, _load_agent_skill_body, _parse_json_object
 
@@ -29,26 +30,37 @@ async def _kb_chat(session: Session, job: Job, stage: str, messages: list[dict],
     run_id links to the background Job; its payload contains the source docId.
     cost_est remains unset/zero: provider token counts are not a supplier bill.
     """
+    fence = current_fence(session, job)
+    if fence is None:
+        with session.no_autoflush:
+            source = session.get(KnowledgeDoc, (job.payload or {}).get('docId'))
+        fence = SourceFence.capture(session, source, job)
+    fence.guard()
     selected_model = kwargs.get("model") or resolve_default_model()
     if "minimax-m3.1" in selected_model.lower():
         # MiniMax defaults to max effort; reasoning shares the output budget.
         kwargs["extra_body"] = {"reasoning_effort": "low", **(kwargs.get("extra_body") or {})}
+    usage_project = job.project_id
     started = time.monotonic()
     result = await chat_completion(messages, **kwargs)
-    session.add(UsageEvent(user_id=job.user_id, project_id=job.project_id, run_id=job.id,
+    # Keep actual cost evidence even when a source is revoked while inference
+    # is in flight, without flushing pending document/derived ORM changes.
+    with Session(session.get_bind()) as usage_session:
+        usage_session.add(UsageEvent(user_id=fence.owner, project_id=usage_project, run_id=fence.job_id,
         agent_id=f"kb.{stage}", model=getattr(result, "model", None) or kwargs.get("model") or resolve_default_model(),
         prompt_tokens=getattr(result, "prompt_tokens", 0) or 0,
         completion_tokens=getattr(result, "completion_tokens", 0) or 0,
         cache_hit_tokens=getattr(result, "cache_hit_tokens", 0) or 0,
         cache_miss_tokens=getattr(result, "cache_miss_tokens", 0) or 0,
         duration_ms=int((time.monotonic() - started) * 1000)))
-    session.commit()
-    publish_job_event(job.id, {"type": "usage", "stage": stage, "docId": (job.payload or {}).get("docId"),
+        usage_session.commit()
+    publish_job_event(fence.job_id, {"type": "usage", "stage": stage, "docId": fence.doc_id,
         "model": getattr(result, "model", None) or kwargs.get("model"),
         "promptTokens": getattr(result, "prompt_tokens", 0) or 0,
         "completionTokens": getattr(result, "completion_tokens", 0) or 0,
         "contentChars": len(result.content),
         "costStatus": "unknown", "costNote": "供应商未返回账单金额；用量已记录，0不代表免费"})
+    fence.guard()
     raw = getattr(result, "raw", {}) or {}
     reason = ((raw.get("choices") or [{}])[0]).get("finish_reason")
     if reason in {"length", "content_filter"}:
@@ -75,6 +87,8 @@ UPLOAD_DIR = Path(__file__).resolve().parents[1] / "api" / "data" / "uploads"
 def _extract_text_from_storage(doc: KnowledgeDoc) -> str:
     """Read real source content; missing files are errors, never title stand-ins."""
     uri = doc.storage_uri or ""
+    fence = fence_for_document(doc)
+    expected = fence.expected_bytes_hash() if fence is not None else doc.hash
     if uri.startswith("inline:"):
         text = uri[len("inline:") :]
         if doc.word_count and doc.word_count > len(text):
@@ -87,9 +101,9 @@ def _extract_text_from_storage(doc: KnowledgeDoc) -> str:
             raise ValueError("原文对象存储地址无效")
         text = download_bytes(object_name).decode("utf-8")
     elif uri.startswith("file://"):
-        text = _read_path(Path(uri[7:]))
+        text = _read_path(uri, expected_hash=expected, fence=fence)
     elif uri and "://" not in uri:
-        text = _read_path(Path(uri))
+        text = _read_path(uri, expected_hash=expected, fence=fence)
     else:
         raise ValueError("原文存储地址缺失或不受支持，请重新上传源文件")
     if not text.strip():
@@ -97,10 +111,16 @@ def _extract_text_from_storage(doc: KnowledgeDoc) -> str:
     return text
 
 
-def _read_path(path: Path) -> str:
-    return read_source_text(path)
+def _read_path(path, *, expected_hash=None, fence=None) -> str:
+    try:
+        source = read_source_snapshot(path, expected_hash=expected_hash)
+        if fence is not None:
+            fence.bind_file(source)
+        return source.text
+    except SourceChangedError as exc:
+        raise KbSourceBytesChanged(str(exc)) from exc
 
-def _persist_local_source(doc_id: str, text: str) -> Path:
+def _persist_local_source(doc_id: str, text: str, *, verified_snapshot=None, verified_raw_hash=None) -> tuple[Path, FileSnapshot]:
     """Atomic UTF-8 source, independent of optional object storage availability.
 
     Original uploads are retained; identifiers never become filesystem paths.
@@ -108,8 +128,18 @@ def _persist_local_source(doc_id: str, text: str) -> Path:
     root = UPLOAD_DIR.resolve()
     root.mkdir(parents=True, exist_ok=True)
     identity = hashlib.sha256(doc_id.encode()).hexdigest()[:24]
-    content_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    encoded = text.encode("utf-8")
+    content_hash = hashlib.sha256(encoded).hexdigest()
     target = root / f"kb-{identity}-{content_hash[:16]}.txt"
+    if verified_snapshot is not None and verified_snapshot.path == target and verified_raw_hash == content_hash:
+        verified_snapshot.check()
+        return target, verified_snapshot
+    if target.is_file():
+        try:
+            existing = read_source_snapshot(target, expected_hash=content_hash)
+            return target, existing.snapshot
+        except (OSError, ValueError):
+            pass
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=root, delete=False) as output:
@@ -117,11 +147,18 @@ def _persist_local_source(doc_id: str, text: str) -> Path:
             output.write(text)
             output.flush()
             os.fsync(output.fileno())
-        os.replace(temporary, target)
+            written = _signature(os.fstat(output.fileno()))
+            os.replace(temporary, target)
+            installed = _signature(os.fstat(output.fileno()))
+            # Rename can change ctime, but not the inode, bytes or mtime.
+            if written[:4] != installed[:4]:
+                raise SourceChangedError('规范化原文在持久化期间被改写')
+            snapshot = FileSnapshot(str(target), target, installed)
+            snapshot.check()
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
-    return target
+    return target, snapshot
 
 
 def _excerpt_coverage(doc: KnowledgeDoc, text: str, limit: int) -> dict[str, Any]:
@@ -149,12 +186,16 @@ def chunk_text(text: str, size: int = 800, overlap: int = 120) -> list[str]:
     return chunks
 
 
+@guarded_source
 async def ingest_document(session: Session, doc: KnowledgeDoc, job: Job) -> None:
     text = _extract_text_from_storage(doc)
     doc.word_count = len(text)
     doc.hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
     # Persist complete cleaned source before optional backups/indexing.
-    local_source = _persist_local_source(doc.id, text)
+    verified = current_fence(session, job)
+    local_source, normalized_snapshot = _persist_local_source(doc.id, text,
+        verified_snapshot=verified.file_snapshot, verified_raw_hash=verified.expected_bytes_hash())
+    object.__setattr__(verified, 'normalized_snapshot', normalized_snapshot)
     doc.storage_uri = str(local_source)
     # MinIO is an optional backup; local primary keeps API reads available.
     try:
@@ -162,16 +203,21 @@ async def ingest_document(session: Session, doc: KnowledgeDoc, job: Job) -> None
 
         object_name = f"kb/{doc.id}/source.txt"
         upload_bytes(object_name, text.encode("utf-8"), content_type="text/plain")
+    except (KbSourceRevoked, JobCancelledError):
+        raise
     except Exception as exc:  # noqa: BLE001
         logger.warning("MinIO upload failed; complete local source retained: %s", type(exc).__name__)
 
     # 持久化全文检索索引（FTS5 bigram + 文档向量），搜索主路径，不依赖 Milvus
     try:
-        result = index_document(doc.id, doc.title, text)
+        result = index_document(doc.id, doc.title, text, guard=current_fence(session, job).guard,
+                                source_document=doc, file_snapshot=normalized_snapshot)
         publish_job_event(
             job.id,
             {"type": "token", "text": f"已建立全文检索索引（{result.get('segments')} 个切片）。\n"},
         )
+    except (KbSourceRevoked, JobCancelledError):
+        raise
     except Exception as exc:  # noqa: BLE001
         logger.warning("persistent index failed: %s", exc)
         raise RuntimeError("全文索引失败，原文已保留，请重试入库") from exc
@@ -181,8 +227,16 @@ async def ingest_document(session: Session, doc: KnowledgeDoc, job: Job) -> None
     try:
         from vector_store import upsert_chunks
 
-        await upsert_chunks(doc.id, chunks)
-        publish_job_event(job.id, {"type": "token", "text": f"已向量化 {len(chunks)} 个切片。\n"})
+        receipt = await upsert_chunks(doc.id, chunks,guard=current_fence(session,job).guard,content_hash=doc.hash)
+        if not isinstance(receipt,dict) or not isinstance(receipt.get('embedding'),dict):
+            raise RuntimeError('可选向量索引未返回可验证状态')
+        profile=receipt['embedding']
+        kind='语义向量' if profile.get('semantic') else '词汇哈希'
+        storage='持久库' if receipt.get('backend')=='milvus' else '进程内缓存'
+        note='；语义embedding不可用' if profile.get('degraded') else ''
+        publish_job_event(job.id, {"type":"token","text":f"已建立{kind}索引（{len(chunks)} 个切片，{storage}{note}）。\n"})
+    except (KbSourceRevoked, JobCancelledError):
+        raise
     except Exception as exc:  # noqa: BLE001
         logger.warning("vector upsert skipped: %s", exc)
         publish_job_event(job.id, {"type": "token", "text": f"向量化跳过：{exc}\n"})
@@ -214,9 +268,16 @@ async def ingest_document(session: Session, doc: KnowledgeDoc, job: Job) -> None
             merged = list(dict.fromkeys([*existing, *tags]))
             doc.tags = merged
             publish_job_event(job.id, {"type": "token", "text": f"自动打标：{', '.join(tags)}\n"})
+    except (KbSourceRevoked, JobCancelledError):
+        raise
     except Exception as exc:  # noqa: BLE001
         logger.warning("auto_tag skipped: %s", exc)
 
+    from app.kb_admission import source_pin
+    scope = current_fence(session, job)
+    job.payload = {**(job.payload or {}), 'sourceCheckpoint': {
+        'admissionId':scope.admission_id, 'binding':source_pin(doc)}}
+    session.add(job)
     doc.status = "ready"
     session.add(doc)
     session.commit()
@@ -306,6 +367,7 @@ async def _full_analysis_context(session: Session, doc: KnowledgeDoc, job: Job, 
     return context, coverage, source_fragments, model
 
 
+@guarded_source
 async def analyze_document(session: Session, doc: KnowledgeDoc, job: Job) -> None:
     _check_cancelled(job)
     text = _extract_text_from_storage(doc)
@@ -501,6 +563,8 @@ async def analyze_document(session: Session, doc: KnowledgeDoc, job: Job) -> Non
         session.commit()
         session.refresh(snap)
         doc.graph_id = snap.id
+    except (KbSourceRevoked, JobCancelledError):
+        raise
     except Exception as exc:  # noqa: BLE001
         logger.warning("graph extract failed: %s", exc)
 
@@ -543,6 +607,8 @@ async def analyze_document(session: Session, doc: KnowledgeDoc, job: Job) -> Non
                 )
             )
         session.commit()
+    except (KbSourceRevoked, JobCancelledError):
+        raise
     except Exception as exc:  # noqa: BLE001
         logger.warning("trope extract failed: %s", exc)
         session.rollback()
@@ -624,6 +690,8 @@ async def analyze_document(session: Session, doc: KnowledgeDoc, job: Job) -> Non
         fp.unit_purposes = unit_purposes
         session.add(fp)
         session.commit()
+    except (KbSourceRevoked, JobCancelledError):
+        raise
     except Exception as exc:  # noqa: BLE001
         logger.warning("fingerprint failed: %s", exc)
         session.rollback()

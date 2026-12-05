@@ -1,4 +1,7 @@
 import { ContextManifest } from "../agent-chat/ContextManifest";
+import {DelegationTree} from "./DelegationTree";
+import {RevalidationButton} from './RevalidationButton';
+import {deliveryWarnings} from './delegationTree';
 import { useQuery } from "@tanstack/react-query";
 import { Badge, StatusBadge, type StatusTone } from "@xiezuomanju/ui";
 import { useState, type CSSProperties } from "react";
@@ -216,7 +219,7 @@ function StepBody({ step }: { step: RunStepItem }) {
   }
 }
 
-export function RunTraceTimeline({ runId }: { runId: string }) {
+export function RunTraceTimeline({ runId,jobId }: { runId: string;jobId?:string|null }) {
   const runQ = useQuery({
     queryKey: ["run", runId],
     queryFn: () => api.getRun(runId),
@@ -232,6 +235,7 @@ export function RunTraceTimeline({ runId }: { runId: string }) {
   const replay = replayQ.data;
   const steps = [...(replay?.steps ?? [])].sort((a, b) => a.seq - b.seq);
   const st = runStatusOf(replay?.run.status ?? run?.status);
+  const warnings=deliveryWarnings(steps,runId,{status:replay?.run.status ?? run?.status,revision:replay?.run.inputJson?.steerRevision ?? run?.inputJson?.steerRevision});
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -246,8 +250,15 @@ export function RunTraceTimeline({ runId }: { runId: string }) {
           {replay?.run.tokenCompletion ?? run?.tokenCompletion ?? 0}
         </span>
         <span className="faint">共 {steps.length} 步</span>
+        {TERMINAL.has(replay?.run.status ?? run?.status ?? '')?<RevalidationButton runId={runId}/>:null}
       </div>
 
+      {warnings.length?<section aria-label="交付警告" role="status" className="panel" style={{padding:12}}>
+        <strong>主任务已完成，但有 {warnings.length} 个可选子任务未完成</strong>
+        <p>已有交付保留。以下建议或评审尚未完成，请核对后再决定是否使用。</p>
+        <ul>{warnings.map(w=><li key={w.runId}>{w.reason || '可选子任务未完成'}{w.errorCode?`（${w.errorCode}）`:''}</li>)}</ul>
+      </section>:null}
+      <DelegationTree steps={steps} runId={runId} jobId={jobId} status={replay?.run.status ?? run?.status} revision={replay?.run.inputJson?.steerRevision} />
       {replayQ.isLoading ? (
         <div className="empty">加载执行轨迹…</div>
       ) : replayQ.isError ? (
@@ -257,7 +268,7 @@ export function RunTraceTimeline({ runId }: { runId: string }) {
       ) : (
         <ol className="step-list">
           {steps.map((step) => (
-            <li key={step.id} className="step-item">
+            <li key={step.id} id={`run-step-${step.id}`} className="step-item">
               <span className="step-item__dot" />
               <div className="step-item__body">
                 <div className="step-item__head">

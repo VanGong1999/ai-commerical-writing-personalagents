@@ -82,3 +82,58 @@ export function finishDraftSave(storage: DraftStorage, project: string, source: 
   }
   saveListeners.get(manuscriptKey(project, source))?.forEach(listener => listener(reconcile));
 }
+
+export type SynopsisDraft = {text: string; baseLogline: string};
+export function readSynopsisDraft(storage: DraftStorage, projectId: string, serverLogline: string): SynopsisDraft {
+  try {
+    const raw = storage.getItem(`synopsis-baseline:${projectId}`);
+    const value = raw && JSON.parse(raw);
+    const legacy = storage.getItem(`synopsis:${projectId}`);
+    if (value && typeof value.text === 'string' && typeof value.baseLogline === 'string' && value.text === legacy) return value;
+    return {text:legacy ?? serverLogline, baseLogline:serverLogline};
+  } catch { return {text:serverLogline, baseLogline:serverLogline}; }
+}
+export function writeSynopsisDraft(storage: DraftStorage, projectId: string, draft: SynopsisDraft): boolean {
+  try {
+    storage.setItem(`synopsis-baseline:${projectId}`, JSON.stringify(draft));
+    storage.setItem(`synopsis:${projectId}`, draft.text);
+    return true;
+  } catch { return false; }
+}
+
+/** Each page writes its own branch. Session pointers survive reload and fork on edit in a duplicated tab. */
+export function createTabDraftStorage(storage: DraftStorage, tab: DraftStorage, owner: string): DraftStorage {
+  const pointerKey = (key: string) => JSON.stringify(['studio-draft-pointer',key]);
+  return {
+    getItem(key) {
+      const pointer=tab.getItem(pointerKey(key));
+      if (pointer === '') return null;
+      return storage.getItem(pointer ?? key);
+    },
+    setItem(key,value) {
+      const branch=JSON.stringify(['studio-draft-branch',owner,key]);
+      storage.setItem(branch,value);
+      tab.setItem(pointerKey(key),branch);
+      storage.setItem(key,value);
+    },
+    removeItem(key) {
+      const pointer=tab.getItem(pointerKey(key));
+      const previous=storage.getItem(pointer || key);
+      if (storage.getItem(key) === previous) storage.removeItem(key);
+      if (pointer) storage.removeItem(pointer);
+      tab.setItem(pointerKey(key),'');
+    },
+  };
+}
+
+const pageDraftOwner = globalThis.crypto?.randomUUID?.() ?? String(Date.now()) + Math.random();
+export function browserDraftStorage(): DraftStorage {
+  return createTabDraftStorage(localStorage,sessionStorage,pageDraftOwner);
+}
+
+export function isSynopsisConflict(error: unknown): boolean {
+  return error instanceof Error && (
+    ('status' in error && error.status === 409) ||
+    /synopsis_version_conflict|project_version_conflict/.test(error.message)
+  );
+}

@@ -26,7 +26,7 @@ pnpm dev:api | pnpm dev:worker | pnpm dev:agent-worker | pnpm dev:web | pnpm dev
    - 卡片回调 `card.action.trigger`（互动确认）
 4. 把 App ID / Secret 写入仓库根 `.env`（勿提交）。
 
-主仓库总览与服务器步骤见根目录 [`README.md`](../../README.md)「飞书对话」。
+主仓库总览与服务器步骤见根目录 [`README.zh-CN.md`](../../README.zh-CN.md)「飞书对话」。
 
 ## 环境变量
 

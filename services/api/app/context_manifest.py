@@ -60,7 +60,7 @@ def context_manifest(messages, original, tools, sections, memory_sources, *, dis
         is_summary = m is summary
         excerpt = (getattr(m, "note", None) or {}).get("message") or text
         calls = m.get("tool_calls") or []
-        rows.append({"id": key, "role": m["role"], "source": "summary" if is_summary else m.get("name") or m["role"],
+        rows.append({"id": key, "role": m["role"], "source": "summary" if is_summary else getattr(m,"source_slot",None) or m.get("name") or m["role"],
                      "hash": _hash(text), "chars": size, "status": "included",
                      "callIds": [c.get("id") for c in _bounded(calls, 16)],
                      **({"callNames": [(c.get("function") or {}).get("name") for c in _bounded(calls, 16)],
@@ -76,7 +76,11 @@ def context_manifest(messages, original, tools, sections, memory_sources, *, dis
     # Source records are built only by the assembly functions that read these bytes.
     slots = [{"source": s["name"], "hash": _hash(s["text"]), "chars": len(s["text"]),
               **_preview(s["text"], 120, s["name"] in {"facts", "user_preferences"})} for s in sections]
-    return _safe_fields({"schema": 1, "mode": "discussion" if discussion else "compaction" if changes else "normal",
+    for _,message,text,_ in sent:
+        if getattr(message,'source_slot',None) in {'read_progress','budget_delivery'}:
+            slots.append({'source':message.source_slot,'hash':_hash(text),'chars':len(text),**_preview(text,120)})
+    return _safe_fields({"schema": 1, **({'readProgressHint':'omitted_budget'} if getattr(messages,'read_progress_omitted',False) else {}),
+            **({'budgetDeliveryHint':messages.budget_delivery_hint} if getattr(messages,'budget_delivery_hint',None) else {}), "mode": "discussion" if discussion else "compaction" if changes else "normal",
             "rows": rows, "count": len(sent), "omitted": len(sent) - len(rows),
             "originalChars": sum(r[3] for r in before), "sentChars": sum(r[3] for r in sent),
             "tools": [t["function"]["name"] for t in tools or []], "slots": slots + memory_sources,

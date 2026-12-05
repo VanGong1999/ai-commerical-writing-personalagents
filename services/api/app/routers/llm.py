@@ -15,6 +15,7 @@ from ..llm_service import (
     chat_completion,
     get_gateway,
     resolve_active_provider_info,
+    resolve_context_budget,
 )
 from ..models import AgentRun, Project, UsageEvent, utcnow
 from ..schemas import APIModel
@@ -134,6 +135,7 @@ def list_llm_providers() -> dict[str, Any]:
     return {
         "default": active["name"].lower().replace(" ", "_"),
         "active": active,
+        "contextBudget": resolve_context_budget(),
         "providers": env_providers,
         "webSearch": web_search_status(),
     }
@@ -157,6 +159,8 @@ async def llm_chat(
     except LlmBusyError as exc:
         return _rate_limited_response(exc)  # type: ignore[return-value]
     except ValueError as exc:
+        if getattr(exc, "code", None) == "context_budget_exceeded":
+            raise HTTPException(413, {"code": exc.code, "retryable": False, "message": str(exc)}) from exc
         if getattr(exc, "code", None) in {"invalid_model_response", "context_length_exceeded"}:
             raise HTTPException(502, {
                 "code": exc.code,
@@ -238,6 +242,8 @@ async def agent_chat(
     except LlmBusyError as exc:
         return _rate_limited_response(exc)
     except ValueError as exc:
+        if getattr(exc, "code", None) == "context_budget_exceeded":
+            raise HTTPException(413, {"code": exc.code, "retryable": False, "message": str(exc)}) from exc
         if getattr(exc, "code", None) in {"invalid_model_response", "context_length_exceeded"}:
             raise HTTPException(502, {
                 "code": exc.code,

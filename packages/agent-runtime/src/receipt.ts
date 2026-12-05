@@ -20,6 +20,8 @@ export type ReceiptInput = {
   doneContract?: DoneContract[];
   inputHash?: string;
   doneContractHash?: string;
+  acceptance?: Receipt["acceptance"];
+  apiAcceptance?: Receipt["apiAcceptance"];
   createdAt?: string;
 };
 
@@ -37,6 +39,8 @@ export function attestReceipt(receipt: Omit<Receipt, "createdAt"> & { createdAt?
     artifacts: receipt.artifactIds,
     inputHash: receipt.inputHash,
     doneContractHash: receipt.doneContractHash,
+    acceptance: receipt.acceptance,
+    apiAcceptance: receipt.apiAcceptance,
     handoff: receipt.handoff,
   });
   return createHash("sha256").update(payload, "utf8").digest("hex").slice(0, 24);
@@ -73,6 +77,8 @@ export function buildReceipt(input: ReceiptInput): Receipt & { attestation: stri
     handoff,
     inputHash,
     doneContractHash,
+    acceptance: input.acceptance,
+    apiAcceptance: input.apiAcceptance,
     createdAt,
   };
   const narrative =

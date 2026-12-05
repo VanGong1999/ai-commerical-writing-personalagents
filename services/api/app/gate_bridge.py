@@ -6,6 +6,7 @@ Python rule fallback. A broken transport is killed and fails closed.
 from __future__ import annotations
 
 import atexit
+import hashlib
 import json
 import math
 import os
@@ -90,9 +91,11 @@ class GateBridge:
                 'packages/domain/src/gates.ts',
                 'packages/agent-runtime/src/gates.ts',
                 'packages/agent-runtime/src/gates.extended.ts',
+                'packages/agent-runtime/src/registry.ts',
+                'packages/agent-runtime/src/revalidation.ts',
             ))
         try:
-            source_state = tuple((path.stat().st_mtime_ns, path.stat().st_size) for path in sources)
+            source_state = tuple((path.stat().st_mtime_ns, path.stat().st_size, hashlib.sha256(path.read_bytes()).hexdigest()) for path in sources)
         except OSError as error:
             self._stop()
             raise GateEngineError('共享 Gate 规则文件不可用') from error

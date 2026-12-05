@@ -13,12 +13,14 @@ import {
 } from "@xiezuomanju/ui";
 import { Select } from "@xiezuomanju/ui";
 import { Download, LayoutGrid, List, Plus } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useMemo, useState, lazy, Suspense } from "react";
 import { api, formatLabel } from "../../api/client";
 import { EmptyState } from "../../components/motion";
 import { formatCnNumber } from "../../lib/format";
 import { stageProgressFor, stageProgressText } from "../studio/stageConfig";
 import { ProjectSnapshotsDrawer } from "./ProjectSnapshotsDrawer";
+
+const ManuscriptImportDialog=lazy(()=>import('./ManuscriptImportDialog'));
 
 const STATUS_LABEL: Record<string, string> = {
   active: "进行中",
@@ -50,8 +52,12 @@ export function deadlineInfo(
 }
 
 export function ProjectsPage() {
+  const [importOpen,setImportOpen]=useState(false);
   const nav = useNavigate();
   const qc = useQueryClient();
+  const [trash, setTrash] = useState(false);
+  const [trashProjectId, setTrashProjectId] = useState("");
+  const [purge, setPurge] = useState<{id:string; projectId?:string; title:string} | null>(null);
   const [format, setFormat] = useState("");
   const [status, setStatus] = useState("");
   const [q, setQ] = useState("");
@@ -93,14 +99,34 @@ export function ProjectsPage() {
   };
 
   const { data = [], isLoading, isError, refetch, isFetching } = useQuery({
-    queryKey: ["projects", format, status, q],
+    queryKey: ["projects", format, status, q, trash],
     queryFn: () =>
       api.listProjects({
         format: format || undefined,
         status: status || undefined,
         q: q || undefined,
+        trash,
       }),
   });
+
+  const liveProjects = useQuery({queryKey:["projects", "live-for-trash"], queryFn:()=>api.listProjects(), enabled:trash});
+  const trashedArtifacts = useQuery({queryKey:["artifact-trash",trashProjectId],
+    queryFn:()=>api.listTrashedArtifacts(trashProjectId), enabled:trash && !!trashProjectId});
+  const refreshTrash = () => {
+    void qc.invalidateQueries({queryKey:["projects"]});
+    void qc.invalidateQueries({queryKey:["artifact-trash"]});
+    void qc.invalidateQueries({queryKey:["artifacts"]});
+  };
+  const restore = useMutation({mutationFn:async (item:{id:string;projectId?:string}) => {
+    if (item.projectId) await api.restoreArtifact(item.projectId,item.id);
+    else await api.restoreProject(item.id);
+  }, onSuccess:()=>{refreshTrash();toast.ok("已恢复，任务保持停止");},
+  onError:(e)=>toast.fail(e instanceof Error ? e.message : "恢复失败")});
+  const permanentlyDelete = useMutation({mutationFn:async (item:{id:string;projectId?:string}) => {
+    if (item.projectId) await api.purgeArtifact(item.projectId,item.id);
+    else await api.purgeProject(item.id);
+  }, onSuccess:()=>{setPurge(null);refreshTrash();toast.ok("已永久删除");},
+  onError:(e)=>toast.fail(e instanceof Error ? e.message : "永久删除失败")});
 
   const sorted = useMemo(() => {
     const list = [...data];
@@ -133,7 +159,7 @@ export function ProjectsPage() {
     mutationFn: (id: string) => api.deleteProject(id),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["projects"] });
-      toast.ok("项目已删除");
+      toast.ok("项目已移入回收站，任务已停止");
     },
     onError: () => toast.fail("删除失败"),
   });
@@ -145,13 +171,16 @@ export function ProjectsPage() {
         description="管理创作项目、进度与投稿状态"
         actions={
           <div className="row" style={{ gap: 8 }}>
+            <Button onClick={()=>setImportOpen(true)}>导入作品</Button>
+            <Button onClick={()=>void nav({to:"/settings",hash:"backups"})}>完整备份与恢复</Button>
+            <Button onClick={()=>setTrash(!trash)}>{trash ? "返回项目" : "回收站"}</Button>
             <Button
               variant="ghost"
               disabled={exporting}
               onClick={() => void exportAll()}
             >
               <Download size={15} />
-              {exporting ? "导出中…" : "导出全部"}
+              {exporting ? "导出中…" : "导出当前稿件 JSON"}
             </Button>
             <Button
               variant="primary"
@@ -233,6 +262,29 @@ export function ProjectsPage() {
         />
       </Toolbar>
 
+      {trash && <section className="panel" aria-label="回收站">
+        <p>回收站保留作品、历史版本、快照及关联引用，直到你单独永久删除。恢复后任务保持停止。</p>
+        <h3>已删除项目</h3>
+        {data.map(p=><div key={p.id} className="row" style={{gap:8,marginBottom:8}}>
+          <span>{p.title} · {p.deletedAt ? new Date(p.deletedAt).toLocaleString() : ""}</span>
+          <Button loading={restore.isPending} onClick={()=>restore.mutate({id:p.id})}>恢复项目</Button>
+          <Button variant="danger" onClick={()=>setPurge({id:p.id,title:p.title})}>永久删除</Button>
+        </div>)}
+        {!isLoading && !data.length && <p className="muted">项目回收站为空</p>}
+        <h3>已删除稿件</h3>
+        <Select value={trashProjectId} onChange={e=>setTrashProjectId(e.target.value)}>
+          <option value="">选择项目查看稿件回收站</option>
+          {(liveProjects.data || []).map(p=><option key={p.id} value={p.id}>{p.title}</option>)}
+        </Select>
+        {trashedArtifacts.isError && <p>稿件列表加载失败，请重新选择项目。</p>}
+        {trashedArtifacts.data?.map(a=><div key={a.id} className="row" style={{gap:8,marginTop:8}}>
+          <span>{a.title} · v{a.version}</span>
+          <Button loading={restore.isPending} onClick={()=>restore.mutate({id:a.id,projectId:a.projectId})}>恢复稿件</Button>
+          <Button variant="danger" onClick={()=>setPurge({id:a.id,projectId:a.projectId,title:a.title})}>永久删除</Button>
+        </div>)}
+        {trashProjectId && trashedArtifacts.data?.length === 0 && <p>稿件回收站为空</p>}
+      </section>}
+
       <div className="projects-results scroll-region list-scroll-region">
       {isLoading && <div className="empty">加载中…</div>}
 
@@ -245,7 +297,7 @@ export function ProjectsPage() {
         </div>
       )}
 
-      {!isLoading && !isError && !sorted.length && (
+      {!trash && !isLoading && !isError && !sorted.length && (
         <EmptyState
           icon={<Plus size={26} />}
           title="还没有项目"
@@ -261,7 +313,7 @@ export function ProjectsPage() {
         />
       )}
 
-      {!isLoading && view === "card" && sorted.length > 0 && (
+      {!trash && !isLoading && view === "card" && sorted.length > 0 && (
         <div className="card-grid card-grid--projects">
             {sorted.map((p) => {
               const prog = stageProgressFor(p.format, p.stage);
@@ -377,7 +429,7 @@ export function ProjectsPage() {
         </div>
       )}
 
-      {!isLoading && view === "list" && sorted.length > 0 && (
+      {!trash && !isLoading && view === "list" && sorted.length > 0 && (
         <div className="panel">
           <table className="table">
             <thead>
@@ -441,13 +493,18 @@ export function ProjectsPage() {
 
       <ConfirmDialog
         open={!!deleteId}
-        title="删除项目？"
-        description="将删除项目及其产物，不可恢复。"
+        title="移入回收站？"
+        description="停止项目的活跃任务，并将项目移入回收站。作品、历史版本及快照完整保留，可随时恢复。"
         danger
-        confirmLabel="删除"
+        confirmLabel="移入回收站"
         onOpenChange={(o) => !o && setDeleteId(null)}
         onConfirm={() => deleteId && del.mutate(deleteId)}
       />
+      <ConfirmDialog open={!!purge} title={`永久删除《${purge?.title || ""}》？`}
+        description={purge?.projectId ? "永久删除该稿件、历史版本及其知识对象，无法恢复。项目快照中的独立备份仍保留。" : "永久删除整个项目、稿件、所有版本、快照、记忆和任务记录，无法恢复。操作审计仍保留。"}
+        danger confirmLabel="永久删除，无法恢复" onOpenChange={o=>!o && setPurge(null)}
+        onConfirm={()=>purge && permanentlyDelete.mutate(purge)} />
+      {importOpen&&<Suspense fallback={<div role="status">加载导入向导…</div>}><ManuscriptImportDialog open={importOpen} onOpenChange={setImportOpen}/></Suspense>}
       <ProjectSnapshotsDrawer projectId={snapProjectId} onClose={() => setSnapProjectId(null)} />
     </div>
   );

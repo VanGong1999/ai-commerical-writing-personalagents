@@ -23,7 +23,7 @@ def pipeline(monkeypatch, tmp_path):
     monkeypatch.setattr(module, "is_cancelled", lambda _id: False)
     monkeypatch.setattr(importlib.import_module("worker_handlers"), "publish_job_event", lambda *_args: None)
     monkeypatch.setattr(module, "get_settings", lambda: SimpleNamespace(minio_bucket="test"))
-    async def vector(*_args):
+    async def vector(*_args,**_kwargs):
         return None
     def unavailable(*_args, **_kwargs):
         raise OSError("storage unavailable")
@@ -33,7 +33,7 @@ def pipeline(monkeypatch, tmp_path):
     async def chat(*_args, **_kwargs):
         return SimpleNamespace(content='{"markdown":"只分析可见摘录","tags":[],"nodes":[],"edges":[],"tropes":[]}')
     monkeypatch.setattr(module, "chat_completion", chat)
-    monkeypatch.setattr(module, "index_document", lambda *_args: {"segments": 1})
+    monkeypatch.setattr(module, "index_document", lambda *_args, **_kwargs: {"segments": 1})
     monkeypatch.setattr(module, "_load_agent_skill_body", lambda *_args: "")
     monkeypatch.setattr(module, "REPORT_TYPES", [("dissect_params", "测试报告")])
     engine = create_engine(f"sqlite:///{tmp_path / 'kb.db'}")
@@ -59,7 +59,7 @@ def test_minio_outage_preserves_full_source_and_original_upload(pipeline, tmp_pa
     original = tmp_path / "original.txt"
     original.write_text(text, encoding="utf-8")
     indexed = []
-    monkeypatch.setattr(module, "index_document", lambda _id, _title, source: indexed.append(source) or {"segments": 1})
+    monkeypatch.setattr(module, "index_document", lambda _id, _title, source, **_kwargs: indexed.append(source) or {"segments": 1})
     doc, job = doc_job(session, str(original))
     asyncio.run(module.ingest_document(session, doc, job))
     assert not doc.storage_uri.startswith("inline:")
@@ -71,6 +71,21 @@ def test_minio_outage_preserves_full_source_and_original_upload(pipeline, tmp_pa
     assert indexed == [text]
     assert doc.word_count == len(text)
     assert doc.hash == hashlib.sha256(text.encode()).hexdigest()
+
+
+def test_normalized_source_changed_during_backup_cannot_be_indexed(pipeline, tmp_path, monkeypatch):
+    module, session = pipeline
+    from app import db
+    monkeypatch.setattr(db, 'engine', session.get_bind())
+    retrieval = importlib.import_module('kb_retrieval')
+    monkeypatch.setattr(module, 'index_document', retrieval.index_document)
+    doc, job = doc_job(session, 'inline:NORMALRACE5522原始有效内容。')
+    def change_file(*args, **kwargs):
+        Path(doc.storage_uri).write_text('规范化目标被改写。')
+        raise OSError('backup failed after mutation')
+    monkeypatch.setitem(sys.modules, 'minio_store', SimpleNamespace(upload_bytes=change_file))
+    with pytest.raises((ValueError, RuntimeError), match='变化|改写|索引失败'):
+        asyncio.run(module.ingest_document(session, doc, job))
 
 
 @pytest.mark.parametrize("source", ["missing.txt", "empty.txt", "broken.docx"])
@@ -202,6 +217,7 @@ def test_analyze_api_keeps_sample_default_and_validates_explicit_full(pipeline, 
     monkeypatch.setattr(kb, "publish_job_event", lambda *_args: None)
     doc, _job = doc_job(session, "inline:原文")
     doc.word_count = 27000
+    doc.user_id = kb._user()
     session.commit()
     def override_session():
         yield session
@@ -323,7 +339,8 @@ def test_job_worker_recovery_never_interrupts_active_agent_jobs(pipeline):
     worker.recover_orphaned_jobs(session)
     session.refresh(agent); session.refresh(kb)
     assert agent.status == 'running' and agent.error is None
-    assert kb.status == 'failed'
+    # A pre-lease execution has unknown liveness; explicit cancel/retry is required.
+    assert kb.status == 'running'
 
 
 def test_minimax_kb_bounds_reasoning_budget(pipeline, monkeypatch):
@@ -348,3 +365,59 @@ def test_worker_reads_exact_moved_source_without_rewriting_doc(pipeline, tmp_pat
     doc, _ = doc_job(session, str(legacy))
     assert module._extract_text_from_storage(doc) == text
     assert doc.storage_uri == str(legacy)
+
+@pytest.mark.parametrize('entry',['ingest','analyze'])
+@pytest.mark.parametrize('revocation',['delete','owner','cancel','binding','job_owner'])
+def test_revoked_source_during_model_return_rejects_output_but_keeps_usage(pipeline,monkeypatch,entry,revocation):
+    module,session=pipeline
+    from app.models import UsageEvent
+    handlers=importlib.import_module('worker_handlers')
+    doc,job=doc_job(session,'inline:撤销源原文')
+    job.type='kb.ingest' if entry=='ingest' else 'kb.analyze';session.add(job);session.commit()
+    doc_id,job_id=doc.id,job.id;calls=[]
+    async def delayed(*args,**kwargs):
+        calls.append(1)
+        with Session(session.get_bind()) as other:
+            source=other.get(KnowledgeDoc,doc_id)
+            if revocation=='delete':other.delete(source)
+            elif revocation=='owner':source.user_id='new-owner';source.status='ready';other.add(source)
+            elif revocation=='job_owner':
+                source.user_id='new-owner';source.status='parsing';other.add(source)
+                work=other.get(Job,job_id);work.user_id='new-owner';other.add(work)
+            elif revocation=='binding':source.storage_uri='inline:new source';source.hash='new-hash';source.status='ready';other.add(source)
+            else:
+                work=other.get(Job,job_id);work.status='cancelled';other.add(work)
+            other.commit()
+        return SimpleNamespace(content='{"markdown":"撤销后的迟到结果","tags":[],"nodes":[],"edges":[],"tropes":[]}',model='MiniMax-M3.1-Flash',prompt_tokens=37,completion_tokens=11)
+    monkeypatch.setattr(module,'chat_completion',delayed)
+    with pytest.raises(handlers.JobCancelledError):
+        asyncio.run((handlers.handle_kb_ingest if entry=='ingest' else handlers.handle_kb_analyze)(session,job))
+    session.rollback()
+    assert len(calls)==1 and not session.exec(select(AnalysisReport)).all()
+    with Session(session.get_bind()) as verify:
+        source=verify.get(KnowledgeDoc,doc_id)
+        if revocation=='delete':assert source is None
+        elif revocation=='owner':assert source.user_id=='new-owner' and source.status=='ready'
+        elif revocation=='job_owner':assert source.user_id=='new-owner' and source.status=='parsing'
+        elif revocation=='binding':assert source.storage_uri=='inline:new source' and source.hash=='new-hash' and source.status=='ready'
+        else:assert source.status==('failed' if entry=='ingest' else 'ready')
+        usage=verify.exec(select(UsageEvent).where(UsageEvent.run_id==job_id)).all()
+        assert len(usage)==1 and usage[0].prompt_tokens==37 and usage[0].user_id=='test'
+
+
+def test_report_commit_rechecks_source_after_model_boundary(pipeline,monkeypatch):
+    module,session=pipeline
+    handlers=importlib.import_module('worker_handlers')
+    from app.models import UsageEvent
+    doc,job=doc_job(session,'inline:提交竞争源文')
+    job.type='kb.analyze';session.commit();identity=doc.id
+    parse=module._strict_json
+    def revoke_after_response(content):
+        result=parse(content)
+        with Session(session.get_bind()) as other:
+            other.delete(other.get(KnowledgeDoc,identity));other.commit()
+        return result
+    monkeypatch.setattr(module,'_strict_json',revoke_after_response)
+    with pytest.raises(handlers.JobCancelledError):asyncio.run(handlers.handle_kb_analyze(session,job))
+    assert not session.exec(select(AnalysisReport)).all()
+    assert len(session.exec(select(UsageEvent)).all())==1

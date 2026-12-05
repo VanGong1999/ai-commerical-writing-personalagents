@@ -12,17 +12,26 @@ import math
 import re
 from pathlib import Path
 from typing import Any
+from embedding_space import embed_texts, collection_name, clip_utf8
+from kb_retrieval import query_matches_fields
+from knowledge_vector_cache import replace_rows, read_rows, read_state, activate_collection
+from app.job_worker_lease import WorkerLeaseLost
 
 logger = logging.getLogger("knowledge_vector")
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-INDEX_PATH = REPO_ROOT / "knowledge" / "00-meta" / "search-index.json"
-KNOWLEDGE_ROOT = REPO_ROOT / "knowledge"
+from app.knowledge_paths import methodology_root
+KNOWLEDGE_ROOT = methodology_root()
+INDEX_PATH = KNOWLEDGE_ROOT / "00-meta" / "search-index.json"
 LOCAL_DIM = 64
 COLLECTION_NAME = "kb_knowledge"
 
 _TOKEN_RE = re.compile(r"[\w\u4e00-\u9fff]+", re.UNICODE)
 _MEMORY: list[dict[str, Any]] = []
+
+
+def _corpus_id():
+    return hashlib.sha256(str(KNOWLEDGE_ROOT.resolve()).encode()).hexdigest()
 
 
 def local_embed(texts: list[str], dim: int = LOCAL_DIM) -> list[list[float]]:
@@ -51,8 +60,8 @@ def _use_milvus() -> bool:
 
 
 def _load_articles() -> list[dict[str, Any]]:
-    if not INDEX_PATH.exists():
-        return []
+    if not INDEX_PATH.is_file():
+        raise FileNotFoundError('方法库索引未安装；请安装方法语料并生成00-meta/search-index.json，或配置KNOWLEDGE_ROOT')
     raw = json.loads(INDEX_PATH.read_text(encoding="utf-8"))
     if isinstance(raw, dict) and "articles" in raw:
         return list(raw["articles"])
@@ -65,7 +74,10 @@ def _article_text(article: dict[str, Any]) -> str:
     path = str(article.get("path") or "")
     body = ""
     if path:
-        fp = KNOWLEDGE_ROOT / path
+        root=KNOWLEDGE_ROOT.resolve()
+        fp=(root/path).resolve()
+        if Path(path).is_absolute() or not fp.is_relative_to(root):
+            raise ValueError('Knowledge source must stay inside the configured methodology root')
         if fp.exists():
             body = fp.read_text(encoding="utf-8")[:1800]
     parts = [
@@ -77,10 +89,9 @@ def _article_text(article: dict[str, Any]) -> str:
     return "\n".join(p for p in parts if p).strip()
 
 
-def _ensure_collection(dim: int):
+def _ensure_collection(dim: int, name=COLLECTION_NAME):
     from pymilvus import Collection, CollectionSchema, DataType, FieldSchema, utility
 
-    name = COLLECTION_NAME
     if utility.has_collection(name):
         return Collection(name)
     fields = [
@@ -105,47 +116,38 @@ async def reindex_knowledge(*, limit: int | None = None) -> dict[str, Any]:
     if limit:
         articles = articles[:limit]
     texts = [_article_text(a) or str(a.get("title") or a.get("id") or "") for a in articles]
-    vectors = local_embed(texts)
-    # 可选：若配置了 embedding API，尝试覆盖（失败则保留 local）
-    try:
-        from app.llm_service import get_gateway
-
-        gateway = get_gateway()
-        api_vecs = await gateway.embed(texts)
-        if api_vecs and len(api_vecs) == len(texts) and len(api_vecs[0]) >= 8:
-            # 映射到 LOCAL_DIM 以便与现有 collection 对齐
-            mapped = []
-            for v in api_vecs:
-                if len(v) == LOCAL_DIM:
-                    mapped.append(v)
-                else:
-                    # 折叠到 LOCAL_DIM
-                    folded = [0.0] * LOCAL_DIM
-                    for i, x in enumerate(v):
-                        folded[i % LOCAL_DIM] += float(x)
-                    n = math.sqrt(sum(x * x for x in folded)) or 1.0
-                    mapped.append([x / n for x in folded])
-            vectors = mapped
-    except Exception as exc:  # noqa: BLE001
-        logger.info("API embed skipped, using local hash embed: %s", exc)
-
+    batch=await embed_texts(texts)
+    vectors=batch.vectors
+    prefix=collection_name(COLLECTION_NAME,batch.space_id)
+    receipt={'count':len(articles),'embedding':batch.receipt()}
+    records=[{'id':str(article.get('id') or f'k_{i}'),'path':str(article.get('path') or ''),
+              'title':str(article.get('title') or ''),'category':str(article.get('category') or ''),
+              'text':texts[i],'embedding':vectors[i],'spaceId':batch.space_id}
+             for i,article in enumerate(articles)]
+    generation=replace_rows(records,batch.space_id,corpus_id=_corpus_id())
+    name=prefix+"_r"+generation
     if _use_milvus():
         try:
             from pymilvus import utility
 
-            if utility.has_collection(COLLECTION_NAME):
-                utility.drop_collection(COLLECTION_NAME)
-            col = _ensure_collection(LOCAL_DIM)
-            ids = [str(a.get("id") or f"k_{i}")[:90] for i, a in enumerate(articles)]
-            paths = [str(a.get("path") or "")[:250] for a in articles]
-            titles = [str(a.get("title") or "")[:250] for a in articles]
-            cats = [str(a.get("category") or "")[:60] for a in articles]
-            texts_trim = [t[:1900] for t in texts]
+            col = _ensure_collection(batch.dimension,name)
+            ids = [str(a.get("id") or f"k_{i}") for i, a in enumerate(articles)]
+            paths = [str(a.get("path") or "") for a in articles]
+            titles = [clip_utf8(a.get("title"),250) for a in articles]
+            cats = [clip_utf8(a.get("category"),60) for a in articles]
+            texts_trim = [clip_utf8(t,1900) for t in texts]
             col.insert([ids, paths, titles, cats, texts_trim, vectors])
             col.flush()
+            if not activate_collection(batch.space_id,generation,name):
+                from worker_handlers import JobCancelledError
+                raise JobCancelledError('方法库已由后续重建接管，旧集合未激活')
             _MEMORY = []
-            return {"ok": True, "backend": "milvus", "count": len(articles), "collection": COLLECTION_NAME}
+            return {"ok":True,"backend":"milvus","collection":name,**receipt}
+        except WorkerLeaseLost:
+            raise
         except Exception as exc:  # noqa: BLE001
+            from worker_handlers import JobCancelledError
+            if isinstance(exc,JobCancelledError):raise
             logger.warning("milvus knowledge reindex failed: %s", exc)
 
     _MEMORY = [
@@ -156,22 +158,27 @@ async def reindex_knowledge(*, limit: int | None = None) -> dict[str, Any]:
             "category": str(a.get("category") or ""),
             "text": texts[i][:1900],
             "embedding": vectors[i],
+            "spaceId":batch.space_id,
         }
         for i, a in enumerate(articles)
     ]
-    return {"ok": True, "backend": "memory", "count": len(_MEMORY), "collection": COLLECTION_NAME}
+    return {"ok":True,"backend":"sqlite","collection":None,**receipt}
 
 
-def search_knowledge_vectors(query: str, limit: int = 8, category: str | None = None) -> list[dict[str, Any]]:
-    qvec = local_embed([query])[0]
-    if _use_milvus():
+async def search_knowledge_vectors(query: str, limit: int = 8, category: str | None = None) -> dict:
+    batch=await embed_texts([query])
+    qvec=batch.vectors[0]
+    state=read_state(batch.space_id,corpus_id=_corpus_id())
+    info={**batch.receipt(),'indexState':('ready' if state['count'] else 'empty') if state else 'requires_reindex'}
+    name=state['collection'] if state else None
+    if name and _use_milvus():
         try:
             from pymilvus import Collection, utility
 
-            if utility.has_collection(COLLECTION_NAME):
-                col = Collection(COLLECTION_NAME)
+            if utility.has_collection(name):
+                col = Collection(name)
                 col.load()
-                expr = f'category == "{category}"' if category else None
+                expr = 'category == '+json.dumps(category) if category else None
                 res = col.search(
                     [qvec],
                     "embedding",
@@ -181,8 +188,10 @@ def search_knowledge_vectors(query: str, limit: int = 8, category: str | None = 
                     output_fields=["path", "title", "category", "text"],
                 )
                 hits: list[dict[str, Any]] = []
-                for batch in res:
-                    for hit in batch:
+                for result_batch in res:
+                    for hit in result_batch:
+                        if batch.mode=='local_hash' and not query_matches_fields(query,[hit.entity.get('text') or '',hit.entity.get('title') or '']):
+                            continue
                         hits.append(
                             {
                                 "id": hit.id,
@@ -191,18 +200,27 @@ def search_knowledge_vectors(query: str, limit: int = 8, category: str | None = 
                                 "category": hit.entity.get("category"),
                                 "summary": (hit.entity.get("text") or "")[:240],
                                 "score": float(hit.distance),
-                                "source": "vector",
+                                "source": "semantic-embedding" if batch.mode=="remote" else "lexical-hash",
+                                "embedding":batch.receipt(),
                             }
                         )
-                return hits
+                if hits:return {"hits":hits,"embedding":{**info,'backend':'milvus'}}
         except Exception as exc:  # noqa: BLE001
             logger.info("milvus knowledge search failed: %s", exc)
 
     scored: list[dict[str, Any]] = []
-    for row in _MEMORY:
+    current={str(article.get('id') or f'k_{i}'):article for i,article in enumerate(_load_articles())}
+    for row in read_rows(batch.space_id,corpus_id=_corpus_id()):
+        article=current.get(row['id'])
+        if article is None or str(article.get('path') or '')!=row['path']:
+            continue
         if category and category not in str(row.get("category") or ""):
             continue
         emb = row["embedding"]
+        if row.get("spaceId")!=batch.space_id or len(emb)!=batch.dimension:
+            continue
+        if batch.mode=='local_hash' and not query_matches_fields(query,[row['text']]):
+            continue
         score = sum(a * b for a, b in zip(qvec, emb))
         scored.append(
             {
@@ -212,8 +230,9 @@ def search_knowledge_vectors(query: str, limit: int = 8, category: str | None = 
                 "category": row["category"],
                 "summary": row["text"][:240],
                 "score": float(score),
-                "source": "vector-memory",
+                "source": "semantic-embedding-sqlite" if batch.mode=="remote" else "lexical-hash-sqlite",
+                "embedding":batch.receipt(),
             }
         )
     scored.sort(key=lambda x: x["score"], reverse=True)
-    return scored[:limit]
+    return {"hits":scored[:limit],"embedding":{**info,'backend':'sqlite'}}

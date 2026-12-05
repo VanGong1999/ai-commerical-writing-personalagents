@@ -1,4 +1,5 @@
 import hashlib
+import json
 
 import pytest
 from sqlalchemy.pool import StaticPool
@@ -169,7 +170,7 @@ def test_personal_agent_reads_hash_and_writes_explicit_writable_mount(mounted):
         conv = Conversation(user_id='test')
         text, detail = asyncio.run(_execute_supervisor_tool('read', {'path':'/files/drafts/chapter.md'}, session, conv))
         assert detail['hash'] in text
-        assert 'readOnly=false' in text
+        assert json.loads(text)['readOnly'] is False
         text, _ = asyncio.run(_execute_supervisor_tool('write', {'path':'/files/drafts/chapter.md','content':'已修改','expected_hash':detail['hash']}, session, conv))
         assert '失败' not in text
         assert (root / 'chapter.md').read_text() == '已修改'

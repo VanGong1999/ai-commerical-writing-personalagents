@@ -58,4 +58,13 @@ output/
 knowledge/*
 llmwiki-export/*
 
-docs/
+# Keep local plans/audits private; publish only the maintained engineering guides.
+docs/*
+!docs/README.md
+!docs/engineering/
+docs/engineering/*
+!docs/engineering/project-layout.zh-CN.md
+!docs/engineering/retrospective.zh-CN.md
+docs-public/architecture/
+docs-public/prd/prd/
+docs-public/

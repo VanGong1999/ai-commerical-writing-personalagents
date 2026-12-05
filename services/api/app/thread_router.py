@@ -241,6 +241,9 @@ def route_user_message(
     for sub in subs:
         run = _run_active(session, sub.run_id)
         if run and run.id:
+            from .personal_agent.confirmations.subscriptions import admit_subscription
+            allowed,request=admit_subscription(session,conversation_id,run,message)
+            if not allowed:return {'action':'wake_chief','requestedDispatch':request,'note':'订阅需按当前授权处理'}
             submit_event(
                 session,
                 conversation_id=steer_mailbox(run.id),
@@ -298,6 +301,9 @@ def route_user_message(
                 continue
             if mention_agent and sub.agent_id and mention_agent not in {sub.agent_id, (sub.agent_id or "").split(".")[-1]}:
                 continue
+            from .personal_agent.confirmations.subscriptions import admit_subscription
+            allowed,request=admit_subscription(session,conversation_id,parent,message,continuation=True)
+            if not allowed:return {'action':'wake_chief','requestedDispatch':request,'note':'续跑需按当前授权处理'}
             return {
                 "action": "continue_run",
                 "sub": sub,

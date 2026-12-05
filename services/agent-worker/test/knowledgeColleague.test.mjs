@@ -1,3 +1,6 @@
+import {beforeEach as beforeApiAcceptance} from 'node:test';
+import {apiProof,installApiAcceptance} from './helpers/apiAcceptance.mjs';
+beforeApiAcceptance(t=>installApiAcceptance(t));
 import test from "node:test";
 import assert from "node:assert/strict";
 import {mkdtempSync, rmSync} from "node:fs";
@@ -10,7 +13,7 @@ test("knowledge colleague uses the registered worker loop and a server-authorize
   const id="25a62f47-7074-41ac-b0a8-c0c540083423", docs=["A"];
   const tools=["kb_search","kb_read","gate_run","done_check","artifact_create","tool_search"];
   const role={id,name:"史料顾问",custom:true,tools,formats:["manju"],runId:"r",runProjectId:"p",documentIds:docs,version:"v1",instructions:{persona:"校核宋代资料"}};
-  for (const key of Object.keys(api)) if (typeof api[key]==="function") t.mock.method(api,key,async()=>[]);
+  for (const key of Object.keys(api)) if (key!=='getAcceptanceEnvironment' && typeof api[key]==="function") t.mock.method(api,key,async()=>[]);
   const root=mkdtempSync(join(tmpdir(),"knowledge-role-"));
   const previous=process.env.AGENT_SESSION_ROOT;
   process.env.AGENT_SESSION_ROOT=root;

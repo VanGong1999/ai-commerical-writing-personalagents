@@ -1,6 +1,6 @@
 {
   "schemaVersion": "writing-ontology/1",
-  "generatedAt": "2026-11-19T12:40:25.870Z",
+  "generatedAt": "2026-12-04T13:26:37.533Z",
   "sharedProperties": [
     {
       "apiName": "projectId",
@@ -1334,6 +1334,13 @@
       "kind": "value_type",
       "schemaExport": "StoryEdgeKindSchema",
       "description": "from story-graph.ts"
+    },
+    {
+      "apiName": "CriticReview",
+      "displayName": "CriticReview",
+      "kind": "value_type",
+      "schemaExport": "CriticReviewSchema",
+      "description": "from entities.ts"
     },
     {
       "apiName": "TaskProposal",
@@ -3687,18 +3694,18 @@
     "framework",
     "character_graph"
   ],
-  "scannedSchemaCount": 328,
+  "scannedSchemaCount": 329,
   "counts": {
     "objectTypes": 53,
     "linkTypes": 20,
     "interfaces": 6,
-    "valueTypes": 109,
+    "valueTypes": 110,
     "structs": 184,
     "actionTypes": 37,
     "functions": 12,
     "views": 8,
     "backingMaps": 26,
-    "scannedSchemas": 328
+    "scannedSchemas": 329
   },
-  "contentHash": "aed9a45a39198580"
+  "contentHash": "7e0a92991b66b4b7"
 }

@@ -2,10 +2,11 @@ import asyncio
 from types import SimpleNamespace
 
 from app.routers.personal_agent import _execute_supervisor_tool
+from app.seed import DEMO_USER
 
 
 def call(name, **args):
-    return asyncio.run(_execute_supervisor_tool(name, args, None, SimpleNamespace(project_id=None)))[1]
+    return asyncio.run(_execute_supervisor_tool(name, args, None, SimpleNamespace(project_id=None, user_id=DEMO_USER)))[1]
 
 
 def test_stage_graph_label_and_unknown():

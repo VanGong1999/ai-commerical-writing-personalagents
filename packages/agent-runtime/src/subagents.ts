@@ -1,6 +1,6 @@
 /**
  * 子智能体编排：子智能体视作工具。
- * 模式：single / parallel / chain；深度限制默认 2。
+ * 模式：single / parallel；深度限制默认 1。
  */
 
 export type SubagentMode = "single" | "parallel";
@@ -45,7 +45,12 @@ export const BUILTIN_SUBAGENTS: SubagentSpec[] = [
     toolsAllowlist: [
       "gate_run",
       "artifact_list",
+      "fs_ls",
+      "fs_read",
+      "fs_grep",
+      "fs_find",
       "bible_read",
+      "payoff_ledger_read",
       "kb_read",
       "kb_search",
       "web_search",
@@ -97,6 +102,7 @@ export function assertParallelSize(tasks: string[], policy = DEFAULT_SUBAGENT_PO
 export function resolveSubagent(role: SubagentRole): SubagentSpec {
   const hit = BUILTIN_SUBAGENTS.find((s) => s.role === role);
   if (!hit) {
+    if (role !== "custom") throw new Error(`Unknown subagent role: ${String(role)}`);
     return {
       role: "custom",
       name: String(role),
@@ -109,7 +115,8 @@ export function resolveSubagent(role: SubagentRole): SubagentSpec {
 
 /** 工具合同：给 LLM 看的 subagent_spawn 描述 */
 export const SUBAGENT_SPAWN_TOOL_DESC =
-  "Spawn a subagent (scout|planner|worker|reviewer) with an isolated task. " +
+  "Spawn a subagent with an isolated task. For scout, omit agentId: the runtime assigns orch.writing with read-only tools. " +
+  "For a custom registered specialist use role=custom and its real agentId; never invent agent names. " +
   "Use when work can be parallelized or needs isolated context. " +
   "Returns a final report only; parent pays for the answer, child bears exploration cost. " +
   "Depth limited; do not nest beyond maxDepth.";

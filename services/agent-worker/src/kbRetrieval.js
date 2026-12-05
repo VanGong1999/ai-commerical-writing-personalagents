@@ -9,12 +9,14 @@ export async function searchKb(api, query, opts = {}, localFallback = () => []) 
   const errors = [];
   const groups = [];
   let mode = opts.mode || "hybrid";
+  let vectorInfo;
   if (sourceScope === "methodology" || sourceScope === "all") {
     let rows;
     try {
       const result = await api.searchKnowledge(query, { ...opts, limit });
       rows = result.hits || [];
       mode = result.mode || mode;
+      vectorInfo = result.vectorInfo;
     } catch {
       rows = localFallback(query, { ...opts, limit });
       mode = "local-fallback";
@@ -24,8 +26,10 @@ export async function searchKb(api, query, opts = {}, localFallback = () => []) 
       id: row.id || row.path, path: row.path, title: row.title,
       category: row.category, tags: row.tags, score: row.score,
       source: "methodology", retrievalSource: row.source,
+      ...(row.embedding ? { embedding: row.embedding } : {}),
       summary: clip(row.summary), snippet: clip(row.snippet || row.summary),
       position: row.locator || row.path || row.id,
+      readHint:{docId:row.id || row.path,sourceScope:"methodology",offset:0,limit:2400},
     })));
   }
   if (sourceScope !== "methodology") {
@@ -41,9 +45,20 @@ export async function searchKb(api, query, opts = {}, localFallback = () => []) 
           const snippets = (row.snippets || []).slice(0, 3).map((s) => ({
             text: clip(s.text), locator: s.locator || null,
           }));
+          const evidence = row.matchEvidence;
+          const anchor = row.readHint?.query;
+          const readHint = { docId, sourceScope: "documents", limit: 2400,
+            ...(typeof anchor === "string" && anchor && Array.from(anchor).length <= 500
+              && evidence?.bodyTerms?.some((term) => typeof term === "string" && term.startsWith(anchor))
+              ? { query: anchor,
+                  ...(Number.isSafeInteger(row.readHint?.offset) && row.readHint.offset >= 0
+                    && /^[a-f0-9]{64}$/.test(row.readHint?.expectedHash || "")
+                    ? { offset: row.readHint.offset, expectedHash: row.readHint.expectedHash } : {}) }
+              : { offset: 0 }) };
           return { id: docId, docId, title: row.title || docs.get(docId)?.title,
             source: "documents", score: row.score, snippets,
-            snippet: snippets[0]?.text || "", position: snippets[0]?.locator || null };
+            snippet: snippets[0]?.text || "", position: snippets[0]?.locator || null,
+            ...(evidence ? { matchEvidence: evidence } : {}), readHint };
         }));
       }
       if (sourceScope === "tropes" || sourceScope === "all") {
@@ -61,5 +76,5 @@ export async function searchKb(api, query, opts = {}, localFallback = () => []) 
   for (let i = 0; i < limit && hits.length < limit; i += 1) {
     for (const group of groups) if (group[i] && hits.length < limit) hits.push(group[i]);
   }
-  return { query, sourceScope, hits, count: hits.length, mode, ...(errors.length ? { errors } : {}) };
+  return { query, sourceScope, hits, count: hits.length, mode, ...(vectorInfo ? { vectorInfo } : {}), ...(errors.length ? { errors } : {}) };
 }

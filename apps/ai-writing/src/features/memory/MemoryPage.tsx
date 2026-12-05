@@ -1,3 +1,6 @@
+import {useBlocker} from '@tanstack/react-router';
+import {useMemoryDraft} from './useMemoryDraft';
+import type {MemorySave} from './memoryDraft';
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { MemoryMeta } from "@xiezuomanju/domain";
 import {
@@ -117,8 +120,16 @@ export function MemoryPage() {
   const [tier, setTier] = useState<MemoryTier | "all">("hot");
   const [q, setQ] = useState("");
   const [path, setPath] = useState("");
-  const [content, setContent] = useState("");
-  const [loadedHash, setLoadedHash] = useState<string | null>(null);
+  const draft=useMemoryDraft();
+  const editor=draft.state?.path===path?draft.state:null;
+  const content=editor?.content??"";
+  const setContent=draft.edit;
+  const loadedHash=editor?.base.hash??null;
+  const unbackedDraft=draft.hasUnbackedDrafts;
+  useBlocker({
+    shouldBlockFn:()=>unbackedDraft&&!confirm("有草稿尚未成功备份，离开将丢失这些编辑。确认离开？"),
+    enableBeforeUnload:unbackedDraft,
+  });
   const [newPath, setNewPath] = useState("/memories/projects/");
   const [coldPreview, setColdPreview] = useState<MemoryMeta[]>([]);
   const [dreamProjectId, setDreamProjectId] = useState("");
@@ -186,36 +197,40 @@ export function MemoryPage() {
   });
 
   useEffect(() => {
-    if (file) {
-      setContent(file.content ?? "");
-      setLoadedHash(file.hash ?? null);
-    }
-  }, [file]);
+    if (file?.path===path)draft.receive({path:file.path,hash:file.hash??null,content:file.content??""});
+  }, [file,path,draft.receive]);
 
   const save = useMutation({
-    mutationFn: () =>
-      api.putMemory(path, content, {
-        expectedHash: loadedHash,
-        checkCas: true,
-        projectId: dreamPid || undefined,
-        changeSummary: "ui save",
-      }),
-    onSuccess: (row) => {
-      setLoadedHash(row.hash ?? null);
-      qc.invalidateQueries({ queryKey: ["memory"] });
-      qc.invalidateQueries({ queryKey: ["memory-file", path] });
-      toast.ok("记忆已保存（CAS）");
+    mutationFn: async (submitted:MemorySave) => {
+      const row=await api.putMemory(submitted.path,submitted.content,{
+        expectedHash:submitted.expectedHash,checkCas:true,changeSummary:"ui save",
+      });
+      if(row.path!==submitted.path||row.content!==submitted.content)
+        throw new Error("保存结果需要核对：请保留草稿并重新读取当前版本，不要重复提交。");
+      return row;
     },
-    onError: (e: Error) => {
-      const msg = e.message || "保存失败";
-      if (msg.includes("memory_conflict") || msg.includes("409")) {
-        toast.fail("并发冲突：其他写入已更新此文件，请刷新后再保存");
-        qc.invalidateQueries({ queryKey: ["memory-file", path] });
-      } else {
-        toast.fail(msg);
-      }
+    onMutate: submitted=>qc.cancelQueries({queryKey:["memory-file",submitted.path]}),
+    onSuccess: (row,submitted) => {
+      draft.finish(submitted,{path:row.path,hash:row.hash??null,content:row.content??""});
+      qc.invalidateQueries({queryKey:["memory"]});
+      qc.invalidateQueries({queryKey:["memory-file",submitted.path]});
+      toast.ok("记忆已保存");
+    },
+    onError: (e:Error,submitted) => {
+      const msg=e.message||"保存失败";
+      if(msg.includes("memory_conflict")||msg.includes("409")){
+        toast.fail("服务器已有更新，已保留你的编辑。请对比并合并后再保存。");
+        qc.invalidateQueries({queryKey:["memory-file",submitted.path]});
+      }else toast.fail(msg);
     },
   });
+  const ready=!!editor&&file?.path===path;
+  const saveDraft=(merge=false)=>{
+    if(!editor||!ready||save.isPending||file?.frozen)return;
+    if(editor.latest&&!merge)return;
+    save.mutate({path:editor.path,content:editor.content,
+      expectedHash:merge&&editor.latest?editor.latest.hash:loadedHash});
+  };
 
   const freeze = useMutation({
     mutationFn: () => api.freezeMemory(path),
@@ -230,7 +245,6 @@ export function MemoryPage() {
     mutationFn: () => api.deleteMemory(path),
     onSuccess: () => {
       setPath("");
-      setContent("");
       qc.invalidateQueries({ queryKey: ["memory"] });
       toast.ok("已删除");
     },
@@ -366,6 +380,7 @@ export function MemoryPage() {
             <span>项目</span>
             <Select
               className="select"
+              aria-label="项目"
               value={dreamProjectId}
               onChange={(e) => { setDreamProjectId(e.target.value); setStoreFilter(""); setPath(""); }}
             >
@@ -381,6 +396,7 @@ export function MemoryPage() {
             <span>Memory Store</span>
             <Select
               className="select"
+              aria-label="Memory Store"
               value={storeFilter}
               onChange={(e) => { setStoreFilter(e.target.value); setPath(""); }}
             >
@@ -658,7 +674,7 @@ export function MemoryPage() {
                   </Badge>
                 </span>
               )}
-              <Button disabled={!path || !!file?.frozen || save.isPending} onClick={() => save.mutate()}>
+              <Button disabled={!ready || !!file?.frozen || save.isPending || !!editor?.latest || !draft.dirty} onClick={() => saveDraft()}>
                 保存
               </Button>
               <HelpTip label="锁定后只能查看，不能修改或删除。适合已确认的人物设定和项目决策。">
@@ -781,11 +797,31 @@ export function MemoryPage() {
               )}
             </div>
           )}
+          {editor && (
+            <div role="status" style={{marginBottom:8}}>
+              {save.isPending?"保存中；你可以继续编辑":editor.latest?"有冲突：你的编辑已保留":draft.dirty?(draft.backedUp?"仅本地 · 已备份未保存草稿":"未保存 · 本地备份失败，请复制保留"):"已保存"}
+            </div>
+          )}
+          {editor?.latest && (
+            <section aria-label="记忆保存冲突" className="stack" style={{marginBottom:12}}>
+              <p>服务器已有其他修改。下方编辑区仍是你的稿件，请保留两边需要的内容，合并后再提交。</p>
+              <DiffCompare leftTitle="服务器新版" rightTitle="你的编辑"
+                left={<pre style={{whiteSpace:"pre-wrap",maxHeight:240,overflow:"auto"}}>{editor.latest.content}</pre>}
+                right={<pre style={{whiteSpace:"pre-wrap",maxHeight:240,overflow:"auto"}}>{content}</pre>} />
+              <div className="row" style={{gap:8}}>
+                <Button disabled={save.isPending||!!file?.frozen} onClick={()=>saveDraft(true)}>已核对并合并，保存编辑稿</Button>
+                <Button disabled={save.isPending} onClick={()=>{
+                  if(editor.latest&&confirm("放弃本地编辑，使用服务器新版？"))draft.discard(editor.latest);
+                }}>放弃本地编辑，使用服务器新版</Button>
+              </div>
+            </section>
+          )}
           <textarea
+            aria-label="记忆编辑内容"
             className="textarea"
             style={{ minHeight: 360, fontFamily: "var(--font-serif)", lineHeight: 1.8 }}
             value={content}
-            readOnly={!!file?.frozen || !path}
+            readOnly={!!file?.frozen || !ready}
             onChange={(e) => setContent(e.target.value)}
             placeholder="选择或新建记忆文件…"
           />

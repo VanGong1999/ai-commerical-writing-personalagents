@@ -1,3 +1,4 @@
+import { appendJobText } from "../../api/jobText";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import {
@@ -181,11 +182,7 @@ export function KbDocPage() {
       setAnalyzeProgress(`已排队：${res.analysisScope === "full" ? "全书分块深拆" : "片段快速分析"}；预计 ${res.estimatedChunks ?? 1} 个分块、最多约 ${res.estimatedCalls ?? 12} 次模型请求（已完成分块可复用）。\n`);
       try {
         for await (const ev of api.getJobEvents(res.jobId)) {
-          const token =
-            (typeof ev.token === "string" && ev.token) ||
-            (typeof ev.text === "string" && ev.text) ||
-            "";
-          if (token) setAnalyzeProgress((p) => p + token);
+          setAnalyzeProgress(previous => appendJobText(previous, ev));
           if (ev.type === "done" || ev.status === "succeeded" || ev.status === "failed") break;
         }
       } catch {

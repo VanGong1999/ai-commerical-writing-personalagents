@@ -1,10 +1,10 @@
 # Agents 完整目录
 
 
-> 每个 Agent = Skill(SKILL.md) + Tools 白名单 + Done Contract；由 Orchestrator 经 Job 调起 Pi session。  
-> **不用** DeepSeek Harness、**不用** LangGraph。  
-> **细粒度完整清单、AI 短板对策、场景 Playbook：见 [`04-fine-grained-agents-skills-tools.md`](./04-fine-grained-agents-skills-tools.md)。**  
-> **短剧更深规格（Duanju*）：见 [`05-duanju-charlie-agents-skills-tools.md`](./05-duanju-charlie-agents-skills-tools.md)。**
+> 每个 Agent = Skill(SKILL.md) + Tools 白名单 + Done Contract；由 Orchestrator 经 Job 调起 Pi session。
+> **不用** DeepSeek Harness、**不用** LangGraph。
+> **细粒度完整清单、AI 短板对策、场景 Playbook：见 [实际岗位注册表](../../packages/agent-runtime/src/registry.ts)。**
+> **短剧更深规格（Duanju*）：见 [短剧阶段实现](../../packages/agent-runtime/src/stages.ts)。**
 
 ---
 
@@ -53,10 +53,10 @@
 
 ### 2.1 MarketBriefAgent（题材市场简报）
 
-- 职责：根据国内/海外、男/女频输出热门方向与红黑榜摘要  
-- 输入：`market`, `channel`, `kb_hotspots?`  
-- 输出：`brief.md` + `recommended_genres[]`  
-- 课源：11/16/17、手册  
+- 职责：根据国内/海外、男/女频输出热门方向与红黑榜摘要
+- 输入：`market`, `channel`, `kb_hotspots?`
+- 输出：`brief.md` + `recommended_genres[]`
+- 课源：11/16/17、手册
 - 可多次生成
 
 ### 2.2 CoreHookAgent（核心梗生成）★
@@ -75,14 +75,14 @@
 
 ### 2.3 CoreHookCriticAgent（核心梗评审）
 
-- 职责：按代入感/爽感/差异化/动机/主线打分并短评  
-- 输出：`scores` + `rank` + `risk_notes`  
+- 职责：按代入感/爽感/差异化/动机/主线打分并短评
+- 输出：`scores` + `rank` + `risk_notes`
 - 可与生成并行（先生成后评，或双模型）
 
 ### 2.4 HookComboAgent（核心梗四步组合）
 
-- 课源：17 课四步组合法 + 元素叠加库  
-- 职责：人工组合逻辑的 AI 辅助（元素拼接而非纯随机）  
+- 课源：17 课四步组合法 + 元素叠加库
+- 职责：人工组合逻辑的 AI 辅助（元素拼接而非纯随机）
 - 输出：组合方案 + 解释
 
 ---
@@ -91,14 +91,14 @@
 
 ### 3.1 DissectAgent（拆书参数）
 
-- 输出：完整参数模板（基本信息/设定/脉络/情绪曲线/人物/七步法/层级）  
-- Tools：read_doc, chunk, kb_index, grep  
-- 门禁：原文过短警告；超长必须分章拆  
+- 输出：完整参数模板（基本信息/设定/脉络/情绪曲线/人物/七步法/层级）
+- Tools：read_doc, chunk, kb_index, grep
+- 门禁：原文过短警告；超长必须分章拆
 
 ### 3.2 GuessBookAgent（猜书/对标分析）
 
-- 模式：综合猜 / 合并猜 / 分章猜（6 课）  
-- 输出：框架、节奏、人设、情绪点、5W1H  
+- 模式：综合猜 / 合并猜 / 分章猜（6 课）
+- 输出：框架、节奏、人设、情绪点、5W1H
 
 ### 3.3 StyleExtractAgent（文风抽取）
 
@@ -118,8 +118,8 @@
 
 ### 4.2 SwapPlanAgent（换元方案）★
 
-- 一度 / 二度；出 ≥3 方案  
-- 输出：映射表 + 理由  
+- 一度 / 二度；出 ≥3 方案
+- 输出：映射表 + 理由
 - Prompt：换元法 3.0 角色规则锁定
 
 ### 4.3 SwapApplyOutlineAgent（换元改纲）
@@ -128,7 +128,7 @@
 
 ### 4.4 WashDraftAgent（洗稿）
 
-- 定基调 + 分段迭代；适合批处理  
+- 定基调 + 分段迭代；适合批处理
 - 门禁：必须声明「洗稿模式」；与「仅仿节奏」模式互斥提示
 
 ### 4.5 ImitateRhythmAgent（仿节奏）
@@ -141,7 +141,7 @@
 
 ### 5.1 CharacterBibleAgent（人设清单）
 
-- 大五人格、欲望、恐惧、秘密、行为模式等  
+- 大五人格、欲望、恐惧、秘密、行为模式等
 - 输出可直接喂正文
 
 ### 5.2 CharacterSoulCheckAgent（灵魂拷问三问）
@@ -222,13 +222,13 @@
 
 ### 7.6 EpisodeOutlineAgent（分集大纲·前十集）★
 
-- 表格+文字；爽点模型注入  
+- 表格+文字；爽点模型注入
 - 禁「起承转合平均分配」指令写入锁定区
 
 ### 7.7 CoolPlotExpandAgent（爽点剧情扩展）
 
 - 核心梗必填；生成 10/20/… 套路剧情再扩写单条
-- **落地状态（2026-11）**：已注册 `struct.cool_expand`，挂 `S2_COOL_BATCH`；粗纲灌池见 [`../prd/30-batch-inspiration-audit.md`](../prd/30-batch-inspiration-audit.md)
+- **落地状态（2026-11）**：已注册 `struct.cool_expand`，挂 `S2_COOL_BATCH`；粗纲灌池见 [功能差距与拆解](../prd/03-feature-gap-analysis.md)
 
 ### 7.8 OutlineExtendAgent（后续大纲扩展）
 
@@ -244,7 +244,7 @@
 
 ### 8.1 EpisodeBodyAgent（分集正文）★
 
-- 分镜+台词；字数/场景/台词上限  
+- 分镜+台词；字数/场景/台词上限
 - 批量队列 10 集一轮
 
 ### 8.2 ChapterBodyAgent（章节正文）
@@ -275,8 +275,8 @@
 
 ### 9.3 DeAITasteAgent（去 AI 味）★
 
-- Skill：`去ai味儿.md` V3.8  
-- 锁定：不改主题走向结局；不删关键要素  
+- Skill：`去ai味儿.md` V3.8
+- 锁定：不改主题走向结局；不删关键要素
 - 输出稿 + checklist
 
 ### 9.4 HumanQCChecklistAgent（人工校稿清单）

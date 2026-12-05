@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {assertCompleteModelResponse} from '../src/modelResponse.js';
+import {assertCompleteModelResponse,requestModelWithRecovery} from '../src/modelResponse.js';
 
 test('truncated tool calls cannot be executed',()=>{
  assert.throws(()=>assertCompleteModelResponse({choices:[{finish_reason:'length',message:{tool_calls:[{id:'partial'}]}}]}),/截断/);
@@ -122,4 +122,13 @@ test('exhausted shared repair allowance blocks overflow summary; unproductive co
     }),err=>!jobRetryDecision(err,0,3).retry);
     assert.equal(summaries,exhausted?0:1);
   }
+});
+
+test('repair evidence retains the reason for rejecting a model candidate',async()=>{
+ const repairs=[];let calls=0;
+ await requestModelWithRecovery({messages:[],request:async()=>++calls===1
+  ? {choices:[{finish_reason:'length',message:{content:'partial'}}]}
+  : {choices:[{finish_reason:'stop',message:{content:'ok'}}]},onRepair:async info=>repairs.push(info)});
+ assert.equal(repairs.length,1);
+ assert.match(repairs[0].message,/截断/);
 });

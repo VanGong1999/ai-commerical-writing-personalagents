@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { CoreHookBody, GateCheck } from "./entities";
+import type { CoreHookBody, GateCheck } from "./entities.ts";
 import { canStrongAdopt, checkCoreHookAdoption, checkEpisodeHook, checkPromptLock, simpleHash } from "./gates.ts";
 
 const hook = (body: Record<string, unknown>) => body as CoreHookBody;

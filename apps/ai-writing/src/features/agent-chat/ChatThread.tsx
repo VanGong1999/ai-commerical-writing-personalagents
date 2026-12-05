@@ -1,4 +1,6 @@
+import { toolResultsByDeclaration } from "./toolCallCausality";
 import { ReferenceChips } from "../references/ReferenceComposer";
+import { parseApprovalEdit, approvalNotice } from "./approvalState";
 import { SelectionResult } from "../references/SelectionResult";
 import { Badge, Button, CollapsibleSection, MarkdownDocument } from "@xiezuomanju/ui";
 import { Bot, Check, Inbox, Loader2, Square, MessageSquarePlus, Wrench, X } from "lucide-react";
@@ -442,9 +444,10 @@ function ConfirmCard({
 }: {
   busy?: boolean;
   editableArgs?: Record<string, unknown> | null;
-  onRespond?: (approve: boolean, editedArgs?: Record<string, unknown>) => void;
+  onRespond?: (approve: boolean, editedArgs?: Record<string, unknown>, messageId?: string) => void;
 }) {
   const [editing, setEditing] = useState(false);
+  const [error, setError] = useState("");
   const [draft, setDraft] = useState(() =>
     editableArgs ? JSON.stringify(editableArgs, null, 2) : "",
   );
@@ -461,16 +464,19 @@ function ConfirmCard({
           />
         </label>
       ) : null}
+      {error ? <span role="alert">{error}</span> : null}
       <Button
         size="sm"
         variant="primary"
         disabled={busy}
         onClick={() => {
-          if (editing && draft.trim()) {
+          if (editing) {
             try {
-              onRespond?.(true, JSON.parse(draft) as Record<string, unknown>);
+              const parsed = parseApprovalEdit(draft);
+              setError("");onRespond?.(true, parsed);
               return;
             } catch {
+              setError("请输入合法的 JSON 参数对象。");
               return;
             }
           }
@@ -522,7 +528,6 @@ export function ChatThread({
   steps,
   plan,
   runningJobs,
-  pendingConfirm,
   busy,
   emptyHint,
   botDirectory,
@@ -530,6 +535,7 @@ export function ChatThread({
   onSteer,
   onStop,
   onFocusRun,
+  onRefreshApproval,
 }: {
   messages: UiMsg[];
   steps: RunStepItem[];
@@ -540,24 +546,19 @@ export function ChatThread({
   emptyHint?: React.ReactNode;
   /** botId → 显示名 / 头像字 */
   botDirectory?: Record<string, { name: string; emoji?: string; color?: string }>;
-  onRespond?: (approve: boolean, editedArgs?: Record<string, unknown>) => void;
+  onRespond?: (approve: boolean, editedArgs?: Record<string, unknown>, messageId?: string) => void;
   onSteer?: (runId: string, message: string) => void;
   onStop?: (jobId: string) => void;
   onFocusRun?: (runId?: string) => void;
+  onRefreshApproval?: () => void;
 }) {
   const { resolve } = useAgentDirectory();
+  const hasAutomatic = messages.some(m => m.actions?.some(a => a.type === "confirm_required" &&
+    ["timeout","veto"].includes(String((a.confirmation as Record<string,unknown> | undefined)?.decisionMode))));
+  const approvalPolicy = useQuery({queryKey:["approval-policy"],queryFn:() => api.getApprovalPolicy(),
+    enabled:hasAutomatic,refetchInterval:hasAutomatic ? 20000 : false});
 
-  const toolResults = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const m of messages) {
-      if (m.role !== "tool") continue;
-      const act = (m.actions || []).find((a) => a?.type === "tool_result") as
-        | { tool_call_id?: string }
-        | undefined;
-      if (act?.tool_call_id) map.set(act.tool_call_id, m.content || "");
-    }
-    return map;
-  }, [messages]);
+  const toolResults = useMemo(() => toolResultsByDeclaration(messages), [messages]);
 
   const visible = useMemo(
     () =>
@@ -619,7 +620,8 @@ export function ChatThread({
     <div className="chat-thread">
       {plan ? (
         <div className="agent-workbench__plan chat-thread__plan">
-          <div className="agent-workbench__plan-goal">{plan.goal || "执行计划"}</div>
+          <div className="agent-workbench__plan-goal">{plan.goal || "任务计划"}</div>
+          <small>已记录计划；实际执行以任务状态为准。</small>
           <ol className="agent-workbench__plan-steps">
             {plan.steps.map((s, i) => (
               <li key={i}>
@@ -678,9 +680,10 @@ export function ChatThread({
           const showActor =
             !isUser && !(prev && prev.role === "assistant" && (prev.botId || null) === (m.botId || null));
           const confirmAction = (m.actions || []).find((a) => a?.type === "confirm_required") as
-            | { args?: Record<string, unknown>; editableArgs?: Record<string, unknown> }
+            | { args?: Record<string, unknown>; editableArgs?: Record<string, unknown>; editable?: boolean }
             | undefined;
-          const editableArgs = confirmAction?.editableArgs || confirmAction?.args || null;
+          const editableArgs = confirmAction?.editable === false ? null : confirmAction?.editableArgs || confirmAction?.args || null;
+          const notice = approvalNotice(m.actions || [], approvalPolicy.data);
           return (
             <div key={m.id} className={`chat-thread__msg chat-thread__msg--${m.role}`}>
               {showActor ? (
@@ -706,10 +709,15 @@ export function ChatThread({
               {(m.evidence || []).length ? <EvidenceBlock evidence={m.evidence || []} /> : null}
               {m.actions?.some(a => ["feishu_reply", "feishu_delivery"].includes(String(a.type))) && <FeishuDelivery message={m} />}
               {calls.length ? (
-                <ToolCallsBlock calls={calls} results={toolResults} pending={busy || m.pending} />
+                <ToolCallsBlock calls={calls} results={toolResults.get(m.id) || new Map<string,string>()} pending={busy || m.pending} />
               ) : null}
-              {m.confirm || (pendingConfirm && m.content === pendingConfirm.message) ? (
-                <ConfirmCard busy={busy} editableArgs={editableArgs} onRespond={onRespond} />
+              {notice ? <div role="status"><strong>{notice.label}</strong>{notice.text ? <p>{notice.text}</p> : null}</div> : null}
+              {confirmAction || m.confirm ? (
+                <>
+                  {m.approvalNeedsRead ? <div role="status">审批结果待核对，请先读取服务端结果。
+                    <Button size="sm" variant="ghost" onClick={onRefreshApproval}>重新核对结果</Button></div> : null}
+                  <ConfirmCard busy={busy || m.approvalNeedsRead} editableArgs={editableArgs} onRespond={(approve,args) => onRespond?.(approve,args,m.id)} />
+                </>
               ) : null}
             </div>
           );

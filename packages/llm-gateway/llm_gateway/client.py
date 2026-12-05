@@ -13,7 +13,9 @@ from typing import Any, Literal
 
 import httpx
 
+from .embedding import EmbeddingUnavailableError, EmbeddingResponseError, parse_embedding_response
 from .settings import GatewaySettings
+from .budget import enforce_request_budget
 
 Role = Literal["system", "user", "assistant", "tool"]
 logger = logging.getLogger(__name__)
@@ -329,6 +331,7 @@ class LLMGateway:
         extra_body: dict[str, Any] | None,
         purpose: str | None = None,
         stream: bool = False,
+        enforce_budget: bool = True,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": resolved_model,
@@ -379,7 +382,16 @@ class LLMGateway:
         )
         if is_local and "reasoning_effort" not in payload:
             payload["reasoning_effort"] = "none"
+        if enforce_budget:
+            enforce_request_budget(payload, self.settings)
+        elif payload.get("max_tokens") is None and payload.get("max_completion_tokens") is None:
+            payload["max_tokens"] = self.settings.llm_context_output_reserve_tokens
         return payload
+
+    def estimate_chat_request_tokens(self, messages: list[ChatMessage], **options: Any) -> int:
+        """Measure the same normalized payload used for dispatch, without sending it."""
+        from .budget import request_tokens
+        return request_tokens(self._build_chat_payload(messages, **options, enforce_budget=False))
 
     @staticmethod
     def _parse_chat_result(data: dict[str, Any], resolved_model: str) -> ChatResult:
@@ -717,23 +729,26 @@ class LLMGateway:
         *,
         model: str | None = None,
     ) -> list[list[float]]:
-        base = (self.settings.embedding_base_url or self.settings.minimax_base_url).rstrip("/")
-        key = self.settings.embedding_api_key or self.settings.minimax_api_key
-        if not key:
-            raise ValueError("Embedding API key is not configured")
-        emb_model = model or self.settings.embedding_model
+        if not isinstance(texts, list) or any(not isinstance(text, str) for text in texts):
+            raise ValueError('Embedding input must be a list of strings')
+        if not texts:
+            return []
+        base = self.settings.embedding_base_url.strip().rstrip('/')
+        emb_model = (model if model is not None else self.settings.embedding_model).strip()
+        if not base or not emb_model:
+            raise EmbeddingUnavailableError('Configure an independent embedding endpoint and model; chat configuration does not enable embeddings')
+        key = self.settings.embedding_api_key.strip()
         client = _get_http_client()
         resp = await _post_with_retry(
             client,
             url=f"{base}/embeddings",
-            headers={
-                "Authorization": f"Bearer {key}",
-                "Content-Type": "application/json",
-            },
+            headers={"Content-Type": "application/json", **({"Authorization": f"Bearer {key}"} if key else {})},
             json={"model": emb_model, "input": texts},
             timeout_s=self.settings.request_timeout_s,
         )
         resp.raise_for_status()
-        data = resp.json()
-        items = sorted(data.get("data") or [], key=lambda x: x.get("index", 0))
-        return [list(item.get("embedding") or []) for item in items]
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise EmbeddingResponseError('Embedding endpoint returned invalid JSON') from exc
+        return parse_embedding_response(data, len(texts))

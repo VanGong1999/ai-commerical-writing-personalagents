@@ -161,63 +161,28 @@ def test_confirm_placeholders_keep_history_valid():
 
 
 def test_reject_updates_placeholder():
+    import json
+    from app.models import Project
+    from app.personal_agent.confirmations.contracts import prepare_confirmation
     with Session(engine) as session:
-        conv = _conv(session)
-        tcid = new_id()
-        session.add(Message(conversation_id=conv.id, role="user", content="写正文"))
-        session.add(
-            Message(
-                conversation_id=conv.id,
-                role="assistant",
-                content="",
-                tool_calls=[
-                    {
-                        "id": tcid,
-                        "type": "function",
-                        "function": {"name": "run_agent", "arguments": '{"instruction":"写正文"}'},
-                    }
-                ],
-            )
-        )
-        session.add(
-            Message(
-                conversation_id=conv.id,
-                role="tool",
-                content="等待用户确认",
-                actions=[{"type": "confirm_pending", "tool": "run_agent", "tool_call_id": tcid, "name": "run_agent"}],
-            )
-        )
-        pending = Message(
-            conversation_id=conv.id,
-            role="assistant",
-            content="即将写正文，是否继续？",
-            actions=[
-                {
-                    "type": "confirm_required",
-                    "tool": "run_agent",
-                    "args": {"instruction": "写正文"},
-                    "tool_call_id": tcid,
-                }
-            ],
-        )
-        session.add(pending)
-        session.commit()
-        session.refresh(pending)
-
-        result = asyncio.run(
-            respond_conversation_impl(session, conv, approve=False, message_id=pending.id)
-        )
-        assert result["ok"] is True
-        assert result["approved"] is False
-
-        tool_rows = list(
-            session.exec(
-                select(Message).where(Message.conversation_id == conv.id, Message.role == "tool")
-            )
-        )
-        assert any("拒绝" in (r.content or "") for r in tool_rows)
-        history = _load_history(session, conv.id)
-        assert any(m.get("tool_call_id") == tcid for m in history)
+        conv=_conv(session)
+        project=Project(user_id=DEMO_USER,title='拒绝绑定回归',format='manju',stage='S0_SETUP')
+        conv.project_id=project.id
+        args={'project_id':project.id,'agent_id':'prose.episode_body','instruction':'写正文'}
+        tcid=new_id()
+        declaration=Message(conversation_id=conv.id,role='assistant',tool_calls=[{'id':tcid,'type':'function',
+            'function':{'name':'run_agent','arguments':json.dumps(args)}}])
+        tool=Message(conversation_id=conv.id,role='tool',content='等待用户确认',actions=[
+            {'type':'confirm_pending','name':'run_agent','tool_call_id':tcid}])
+        session.add_all([project,conv,declaration,tool]);session.commit()
+        action=prepare_confirmation(session,conv,{'type':'confirm_required','tool':'run_agent','args':args,
+            'tool_call_id':tcid,'toolMessageId':tool.id})
+        pending=Message(conversation_id=conv.id,role='assistant',content='是否执行？',actions=[action])
+        session.add(pending);session.commit()
+        result=asyncio.run(respond_conversation_impl(session,conv,approve=False,message_id=pending.id))
+        assert result['ok'] and result['approved'] is False
+        session.refresh(tool);assert '拒绝' in tool.content
+        assert any(message.get('tool_call_id')==tcid for message in _load_history(session,conv.id))
 
 
 def test_compaction_preserves_latest_user_refs_and_complete_tool_round():
@@ -311,7 +276,6 @@ def test_history_budget_rejection_never_calls_provider_in_bot_or_legacy_loop(mon
     monkeypatch.setattr(bot_registry, 'seed_system_bots', lambda *args: [])
     monkeypatch.setattr(bot_registry, 'get_bot', lambda *args: None)
     monkeypatch.setattr(pa, '_load_history', lambda *args, **scope: [{'role': 'user', 'content': 'immutable-ref ' * 6000}])
-    monkeypatch.setattr(pa, '_append_run_step', lambda *args, **kwargs: None)
     monkeypatch.setattr(bot_runtime, 'build_bot_system_prompt', lambda *args: ('static system', []))
     monkeypatch.setattr(bot_runtime, 'tools_for_bot', lambda *args: [])
     events = []
@@ -324,8 +288,9 @@ def test_history_budget_rejection_never_calls_provider_in_bot_or_legacy_loop(mon
         replies = [asyncio.run(pa._run_supervisor_impl(session, conv, emit)),
                    asyncio.run(bot_runtime._run_bot_turn_impl(session, conv, Bot(id='b', name='B'), emit, skip_inbox=True))]
     assert all('预算' in reply for reply in replies)
-    assert len(events) == 2
-    assert all(event == 'error' and data['code'] == 'context_budget_exceeded' for event, data in events)
+    assert [event for event,_ in events] == ['budget_handoff','error','budget_handoff','error']
+    assert all(data['complete'] is False and data['reason']=='context_budget' for event,data in events if event=='budget_handoff')
+    assert all(data['code'] == 'context_budget_exceeded' for event, data in events if event=='error')
 
 
 def test_core_facts_prefer_canonical_bible_and_never_inject_stale_legacy():
@@ -617,7 +582,7 @@ def test_assistant_dispatches_only_complete_authoritative_batch(monkeypatch, con
         chat = assistant.assistant_llm_chat(assistant.AssistantChatIn(message="一批请求"), session)
         if accepted:
             asyncio.run(chat)
-            execute.assert_awaited_once_with("crawl_hotspots", {}, session, None)
+            execute.assert_awaited_once_with("crawl_hotspots", {}, session, None, message="一批请求")
         else:
             with pytest.raises(HTTPException) as error:
                 asyncio.run(chat)

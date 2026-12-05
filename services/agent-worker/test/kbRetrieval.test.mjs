@@ -46,7 +46,7 @@ test("kb_read fetches a bounded uploaded text page and keeps service errors hone
   try {
     api.getKbDocText = async (id, opts) => {
       assert.equal(id, "doc");
-      assert.deepEqual(opts, { offset: 100, limit: 50 });
+      assert.deepEqual(opts, { offset: 100, limit: 50, max_bytes:7600 });
       return { text: "正文", nextOffset: 150 };
     };
     const tools = createWritingTools({ projectId: "p1", publish() {}, allowlist: ["kb_read"] });
@@ -100,4 +100,58 @@ test("web_search preserves disabled status and never substitutes local docs for 
     assert.deepEqual(missing.results, []);
     assert.ok(!missing.docs);
   } finally { api.webSearch = original; }
+});
+
+test('uploaded multi-term search forwards grounded read hints without trusting source identity', async () => {
+  const result = await searchKb({ async searchUploadedKb() { return {
+    docs: [{ id: 'title-only', title: '系统文' }],
+    matches: [{ docId: 'actual', snippets: [{ text: '末世' }],
+      matchEvidence: { bodyTerms: ['末世'], titleTerms: ['系统文'] },
+      readHint: { docId: 'wrong', sourceScope: 'methodology', query: '末世', limit: 2400 } }],
+  }; } }, '系统文 + 末世', { sourceScope: 'documents' });
+  assert.deepEqual(result.hits[0].readHint, { docId: 'actual', sourceScope: 'documents', query: '末世', limit: 2400 });
+  assert.deepEqual(result.hits[0].matchEvidence, { bodyTerms: ['末世'], titleTerms: ['系统文'] });
+  assert.deepEqual(result.hits[1].readHint, { docId: 'title-only', sourceScope: 'documents', offset: 0, limit: 2400 });
+});
+
+test('long literal read hints keep their bounded evidence prefix', async () => {
+  const term = '长定位串'.repeat(150), anchor = term.slice(0, 500);
+  const result = await searchKb({ async searchUploadedKb() { return { matches: [{
+    docId: 'long', snippets: [], matchEvidence: { bodyTerms: [term], titleTerms: [] },
+    readHint: { query: anchor },
+  }] }; } }, term, { sourceScope: 'documents' });
+  assert.equal(result.hits[0].readHint.query, anchor);
+  assert.equal(result.hits[0].readHint.query.length, 500);
+});
+
+test('read hint limit uses Unicode code points, matching the Python endpoint', async () => {
+  const term = '🙂'.repeat(600), anchor = '🙂'.repeat(500);
+  const result = await searchKb({ async searchUploadedKb() { return { matches: [{
+    docId: 'unicode', matchEvidence: { bodyTerms: [term] }, readHint: { query: anchor },
+  }] }; } }, term, { sourceScope: 'documents' });
+  assert.equal(result.hits[0].readHint.query, anchor);
+});
+
+test('uploaded read hint preserves a versioned segment offset for repeated query terms', async () => {
+  const hash = 'a'.repeat(64);
+  const result = await searchKb({ async searchUploadedKb() { return { matches: [{
+    docId: 'chapter3', matchEvidence: { bodyTerms: ['同名词'], titleTerms: [] },
+    readHint: { query: '同名词', offset: 5032, expectedHash: hash },
+  }] }; } }, '同名词 + 第二词', { sourceScope: 'documents' });
+  assert.deepEqual(result.hits[0].readHint, {
+    docId: 'chapter3', sourceScope: 'documents', limit: 2400,
+    query: '同名词', offset: 5032, expectedHash: hash,
+  });
+});
+
+test('methodology retrieval exposes lexical degradation instead of implying semantic evidence', async () => {
+  const profile={mode:'local_hash',semantic:false,degraded:true,reason:'invalid_embedding_response',spaceId:'local_hash_v1_64',dimension:64};
+  const result=await searchKb({async searchKnowledge(){return {hits:[{id:'method',source:'lexical-hash-sqlite',embedding:profile}],mode:'hybrid',vectorInfo:profile};}},'source');
+  assert.deepEqual(result.vectorInfo,profile);
+  assert.deepEqual(result.hits[0].embedding,profile);
+});
+
+test('methodology metadata query is not falsely presented as a literal body locator', async () => {
+  const result=await searchKb({async searchKnowledge(){return {hits:[{id:'method',title:'metadata title'}]};}},'系统文 + 末世');
+  assert.deepEqual(result.hits[0].readHint,{docId:'method',sourceScope:'methodology',offset:0,limit:2400});
 });

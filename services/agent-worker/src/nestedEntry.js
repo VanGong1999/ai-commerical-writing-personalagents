@@ -1,21 +1,16 @@
 /**
- * 子智能体进程级隔离入口：父进程 fork 本文件，通过 NESTED_AGENT_SPEC 传入 job/run，
+ * 子智能体进程级隔离入口：父进程通过有界 IPC 传入 job/run，兼容旧环境变量，
  * 结果以 JSONL 行写回 stdout（{kind:'event'|'result'|'error'}）。
  */
 
-import { parentAdmission, writeFrame } from "./nestedProcess.js";
-
-const raw = process.env.NESTED_AGENT_SPEC;
-if (!raw) {
-  process.stderr.write("missing NESTED_AGENT_SPEC\n");
-  process.exit(2);
-}
+import { parentAdmission, receiveNestedSpec, writeFrame } from "./nestedProcess.js";
 
 let spec;
 try {
-  spec = JSON.parse(raw);
+  spec = await receiveNestedSpec();
 } catch (err) {
-  process.stderr.write(`bad NESTED_AGENT_SPEC: ${err.message}\n`);
+  await writeFrame({kind:'error', code:err.code, message:err.message});
+  process.stderr.write(`${err.message}\n`);
   process.exit(2);
 }
 
@@ -36,6 +31,6 @@ try {
   await writeFrame({ kind: "result", result });
   process.exit(0);
 } catch (err) {
-  await writeFrame({ kind: "error", message: String(err?.message || err) });
+  await writeFrame({ kind: "error", code:err?.code, message: String(err?.message || err) });
   process.exit(1);
 }

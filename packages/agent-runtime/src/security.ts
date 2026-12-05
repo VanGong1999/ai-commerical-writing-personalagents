@@ -1,3 +1,4 @@
+import {declaredToolEffect,toolPolicyAction,readonlyToolNames} from './toolPolicies.ts';
 /**
  * 工具安全三层：
  * 1) tool call gating（allow / ask / deny）
@@ -67,61 +68,19 @@ const DEFAULT_DENY_ARGS = [
   /\bTRUNCATE\b/i,
 ];
 
-const DEFAULT_READONLY_ALLOW = new Set([
-  "fs_ls", "fs_read", "fs_grep", "fs_find",
-  "artifact_list",
-  "project_get",
-  "bible_read",
-  "kb_read",
-  "kb_search",
-  "memory_search",
-  "memory_get",
-  "gate_run",
-  "skill_list",
-  "skill_read",
-  "payoff_ledger",
-  "prompt_render",
-  "web_search",
-  "usage_log",
-]);
+const DEFAULT_READONLY_ALLOW = new Set(readonlyToolNames());
 
 export function payoffLedgerAction(args?: Record<string, unknown>) {
-  if (!args || Array.isArray(args) || typeof args !== "object") return undefined;
-  if (args.entries !== undefined && !Array.isArray(args.entries)) return undefined;
-  if (args.action === undefined) return args.entries?.length ? "replace" : "audit";
-  switch (args.action) {
-    case "load": case "audit": case "plant": case "payoff": case "replace":
-      return args.action;
-    default:
-      return undefined;
-  }
+  return toolPolicyAction('payoff_ledger',args);
 }
 
-/** Explicit effects for catalog reads whose execution can write. Missing args
- * cannot prove a pending ledger call was read-only on its original worker. */
+/** Shared operation effects. Missing arguments cannot prove a pending mixed
+ * operation was read-only on its original worker; unknown names are writes. */
 export function toolOperationEffect(name: string, args?: Record<string, unknown>) {
-  if (name === "checklist_open") return "artifact_write";
-  if (name === "payoff_ledger") {
-    const action = payoffLedgerAction(args);
-    return action === "load" || action === "audit" ? "none" : "memory_write";
-  }
-  return undefined;
+  return declaredToolEffect(name,args);
 }
 
-const WRITEISH = new Set([
-  "memory_merge",
-  "memory_freeze",
-  "lesson_note",
-  "artifact_create",
-  "artifact_update",
-  "bible_write",
-  "kb_write_report",
-  "memory_put",
-  "memory_write",
-  "stage_lock",
-  "job_enqueue",
-  "table_write",
-]);
+
 
 export function defaultSecurityPolicy(
   mode: SecurityMode = "safe",
@@ -188,6 +147,7 @@ function gateCore(
   policy: SecurityPolicy,
 ): SecurityVerdict {
   const mode = policy.mode || "safe";
+  const writeish=toolOperationEffect(toolName,args)!=="none";
   const denyTools = policy.denyToolPatterns || DEFAULT_DENY_TOOLS;
   const denyArgs = policy.denyArgPatterns || DEFAULT_DENY_ARGS;
 
@@ -215,14 +175,14 @@ function gateCore(
       if (
         typeof p === "string" &&
         p.startsWith("/memories/") &&
-        WRITEISH.has(toolName) &&
+        writeish &&
         policy.memoryRoot &&
         !p.startsWith(policy.memoryRoot)
       ) {
         return { decision: "deny", reason: `跨项目记忆路径禁止写入：${p}`, mode };
       }
       for (const pref of policy.protectedPathPrefixes || []) {
-        if (p.includes(pref) && WRITEISH.has(toolName)) {
+        if (p.includes(pref) && writeish) {
           return {
             decision: "deny",
             reason: `受保护路径禁止写入：${pref}`,
@@ -236,7 +196,7 @@ function gateCore(
   if (mode === "readonly") {
     const allow = new Set(policy.readonlyAllow || [...DEFAULT_READONLY_ALLOW]);
     const effect = toolOperationEffect(toolName, args);
-    if (!allow.has(toolName) || (effect && effect !== "none")) {
+    if (!allow.has(toolName) || effect !== "none") {
       return {
         decision: "deny",
         reason: `只读模式禁止「${toolName}」`,
@@ -245,7 +205,7 @@ function gateCore(
     }
   }
 
-  if (mode === "safe" && WRITEISH.has(toolName)) {
+  if (mode === "safe" && writeish) {
     // 写作域默认 allow 白名单写工具；危险写仍 ask
     if (/delete|drop|truncate|force/i.test(toolName) || /delete|drop|truncate/i.test(blob)) {
       return { decision: "ask", reason: `安全模式需人工确认危险写：${toolName}`, mode };
@@ -267,8 +227,10 @@ export function withSecurityGate<TArgs extends Record<string, unknown>>(
   },
   policy: SecurityPolicy,
   onAsk?: (toolName: string, args: TArgs, reason: string) => Promise<boolean>,
+  signal?: AbortSignal,
 ) {
   return async (toolCallId: string, args: TArgs) => {
+    signal?.throwIfAborted();
     const verdict = gateToolCall(tool.name, args || {}, policy);
     if (verdict.decision === "deny") {
       return {
@@ -310,12 +272,15 @@ export function withSecurityGate<TArgs extends Record<string, unknown>>(
         };
       }
     }
+    signal?.throwIfAborted();
     try {
       return await tool.execute(toolCallId, args);
     } catch (err) {
       // The runtime must persist uncertainty and require inspection before any
       // further write. Flattening it into a retryable tool error loses that barrier.
-      if (err && typeof err === "object" && "code" in err && err.code === "mutation_result_unknown") throw err;
+      if (err && typeof err === "object" && "code" in err && (err.code === "mutation_result_unknown" || err.code === "RUN_STEP_PERSIST_FAILED" || ["API_ACCEPTANCE_CHANGED","API_ACCEPTANCE_UNAVAILABLE","ACCEPTANCE_RUNTIME_CHANGED","RUN_CONTRACT_CHANGED"].includes(String(err.code)))) throw err;
+      signal?.throwIfAborted();
+      if(err&&typeof err==='object'&&(('name' in err&&err.name==='AbortError')||('code' in err&&err.code==='ABORT_ERR')))throw err;
       const message = err instanceof Error ? err.message : String(err);
       return {
         content: [

@@ -1,3 +1,6 @@
+import {beforeEach as beforeApiAcceptance} from 'node:test';
+import {apiProof,installApiAcceptance} from './helpers/apiAcceptance.mjs';
+beforeApiAcceptance(t=>installApiAcceptance(t));
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {DatabaseSync} from 'node:sqlite';
@@ -103,7 +106,7 @@ test('proof and both snapshots bind the selected rows and protect the original',
 });
 
 for(const maxTurns of [1,2]) test('restarted critic requires both Schema and done_check with '+maxTurns+' available turns',async t=>{
-  for(const key of Object.keys(api)) if(typeof api[key]==='function' &&
+  for(const key of Object.keys(api)) if(key!=='getAcceptanceEnvironment' && typeof api[key]==='function' &&
     !['listArtifacts','updateArtifact','listArtifactVersions'].includes(key)) t.mock.method(api,key,async()=>[]);
   const {db,list}=fixture(t);
   const root=mkdtempSync(join(tmpdir(),'critic-recovery-'));
@@ -116,7 +119,7 @@ for(const maxTurns of [1,2]) test('restarted critic requires both Schema and don
   db.exec('CREATE TABLE steps(seq INTEGER PRIMARY KEY,doc TEXT)');
   api.appendRunStep.mock.mockImplementation(async(runId,step)=>{
     db.prepare('INSERT INTO steps(doc) VALUES (?)').run(JSON.stringify({...step,runId}));
-    if(step.kind==='tool_result' && step.payload.artifactWrite)controller.abort('interrupt');
+    if(step.kind==='tool_result' && step.payload.artifactWrite)controller.abort(new Error('interrupted'));
   });
   api.getRunReplay=async()=>({steps:db.prepare('SELECT seq,doc FROM steps ORDER BY seq').all()
     .map(({seq,doc})=>({...JSON.parse(doc),seq}))});

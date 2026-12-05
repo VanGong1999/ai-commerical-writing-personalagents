@@ -1,0 +1,413 @@
+[
+  {
+    "name": "reused id in separate rounds",
+    "messages": [
+      {
+        "role": "assistant",
+        "tool_calls": [
+          {
+            "id": "same",
+            "function": {
+              "name": "read",
+              "arguments": "{}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "same",
+        "content": "first"
+      },
+      {
+        "role": "assistant",
+        "tool_calls": [
+          {
+            "id": "same",
+            "function": {
+              "name": "read",
+              "arguments": "{}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "same",
+        "content": "second"
+      }
+    ],
+    "pairs": [
+      [
+        0,
+        0,
+        1
+      ],
+      [
+        2,
+        0,
+        3
+      ]
+    ]
+  },
+  {
+    "name": "duplicate result in same round",
+    "messages": [
+      {
+        "role": "assistant",
+        "tool_calls": [
+          {
+            "id": "same",
+            "function": {
+              "name": "read",
+              "arguments": "{}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "same",
+        "content": "first"
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "same",
+        "content": "untrusted"
+      }
+    ],
+    "pairs": []
+  },
+  {
+    "name": "duplicate declaration in same round",
+    "messages": [
+      {
+        "role": "assistant",
+        "tool_calls": [
+          {
+            "id": "same",
+            "function": {
+              "name": "read",
+              "arguments": "{}"
+            }
+          },
+          {
+            "id": "same",
+            "function": {
+              "name": "read",
+              "arguments": "{}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "same",
+        "content": "untrusted"
+      }
+    ],
+    "pairs": []
+  },
+  {
+    "name": "partial live batch",
+    "messages": [
+      {
+        "role": "assistant",
+        "tool_calls": [
+          {
+            "id": "a",
+            "function": {
+              "name": "read",
+              "arguments": "{}"
+            }
+          },
+          {
+            "id": "b",
+            "function": {
+              "name": "read",
+              "arguments": "{}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "a",
+        "content": "visible"
+      }
+    ],
+    "pairs": [
+      [
+        0,
+        0,
+        1
+      ]
+    ]
+  },
+  {
+    "name": "parallel results can arrive in different order",
+    "messages": [
+      {
+        "role": "assistant",
+        "tool_calls": [
+          {
+            "id": "a",
+            "function": {
+              "name": "read",
+              "arguments": "{}"
+            }
+          },
+          {
+            "id": "b",
+            "function": {
+              "name": "read",
+              "arguments": "{}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "b",
+        "content": "B"
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "a",
+        "content": "A"
+      }
+    ],
+    "pairs": [
+      [
+        0,
+        1,
+        1
+      ],
+      [
+        0,
+        0,
+        2
+      ]
+    ]
+  },
+  {
+    "name": "earlier orphan never poisons later round",
+    "messages": [
+      {
+        "role": "tool",
+        "tool_call_id": "same",
+        "content": "orphan"
+      },
+      {
+        "role": "assistant",
+        "tool_calls": [
+          {
+            "id": "same",
+            "function": {
+              "name": "read",
+              "arguments": "{}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "same",
+        "content": "valid"
+      }
+    ],
+    "pairs": [
+      [
+        1,
+        0,
+        2
+      ]
+    ]
+  },
+  {
+    "name": "ordinary message closes an unfinished round",
+    "messages": [
+      {
+        "role": "assistant",
+        "tool_calls": [
+          {
+            "id": "a",
+            "function": {
+              "name": "read",
+              "arguments": "{}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": "new request"
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "a",
+        "content": "orphan"
+      }
+    ],
+    "pairs": []
+  },
+  {
+    "name": "later invalid round never poisons earlier result",
+    "messages": [
+      {
+        "role": "assistant",
+        "tool_calls": [
+          {
+            "id": "a",
+            "function": {
+              "name": "read",
+              "arguments": "{}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "a",
+        "content": "valid"
+      },
+      {
+        "role": "assistant",
+        "tool_calls": [
+          {
+            "id": "a",
+            "function": {
+              "name": "read",
+              "arguments": "{}"
+            }
+          },
+          {
+            "id": "a",
+            "function": {
+              "name": "read",
+              "arguments": "{}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "a",
+        "content": "ambiguous"
+      }
+    ],
+    "pairs": [
+      [
+        0,
+        0,
+        1
+      ]
+    ]
+  },
+  {
+    "name": "different Bots",
+    "messages": [
+      {
+        "role": "assistant",
+        "actorId": "A",
+        "tool_calls": [
+          {
+            "id": "same",
+            "function": {
+              "name": "list_projects",
+              "arguments": "{}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "actorId": "B",
+        "tool_call_id": "same",
+        "content": "own result"
+      }
+    ],
+    "pairs": []
+  },
+  {
+    "name": "ordinary to Bot",
+    "messages": [
+      {
+        "role": "assistant",
+        "actorId": null,
+        "tool_calls": [
+          {
+            "id": "same",
+            "function": {
+              "name": "list_projects",
+              "arguments": "{}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "actorId": "B",
+        "tool_call_id": "same",
+        "content": "own result"
+      }
+    ],
+    "pairs": []
+  },
+  {
+    "name": "Bot to ordinary",
+    "messages": [
+      {
+        "role": "assistant",
+        "actorId": "A",
+        "tool_calls": [
+          {
+            "id": "same",
+            "function": {
+              "name": "list_projects",
+              "arguments": "{}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "actorId": null,
+        "tool_call_id": "same",
+        "content": "own result"
+      }
+    ],
+    "pairs": []
+  },
+  {
+    "name": "same Bot",
+    "messages": [
+      {
+        "role": "assistant",
+        "actorId": "A",
+        "tool_calls": [
+          {
+            "id": "same",
+            "function": {
+              "name": "list_projects",
+              "arguments": "{}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "actorId": "A",
+        "tool_call_id": "same",
+        "content": "own result"
+      }
+    ],
+    "pairs": [
+      [
+        0,
+        0,
+        1
+      ]
+    ]
+  }
+]

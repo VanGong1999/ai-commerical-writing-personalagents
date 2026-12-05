@@ -52,7 +52,7 @@ import { ProjectReplayPanel } from "../studio/ProjectReplayPanel";
 import { AgentAtlasPanel } from "./AgentAtlasPanel";
 import { DaemonTasksPanel } from "./DaemonTasksPanel";
 import {FleetRosterPanel} from './FleetRosterPanel';
-
+import { approvalResponder } from "../agent-chat/approvalResponse";
 type RightTab = "process" | "inbox" | "backend" | "files" | "replay";
 type WorkbenchView = "chat" | "atlas" | "tasks";
 
@@ -211,15 +211,7 @@ export function AgentWorkbenchPage() {
     }
   };
 
-  const respond = async (approve: boolean) => {
-    try {
-      await session.respond(approve);
-      void refreshConversations();
-      toast.info(approve ? "已批准" : "已拒绝");
-    } catch (e) {
-      toast.fail(`操作失败：${e instanceof Error ? e.message : String(e)}`);
-    }
-  };
+  const respond = approvalResponder(session.respond, () => void refreshConversations());
 
   const dispatchAgent = (agentId: string, label: string) => {
     if (overview?.agents.find(a=>a.id===agentId)?.custom && atlasProjectId) {
@@ -388,7 +380,8 @@ export function AgentWorkbenchPage() {
                     runningJobs={session.runningJobs}
                     pendingConfirm={session.pendingConfirm}
                     busy={session.busy}
-                    onRespond={(a) => void respond(a)}
+                    onRefreshApproval={() => void session.refresh()}
+                    onRespond={(a,edited,id) => void respond(a,edited,id)}
                     onSteer={(runId, msg) =>
                       void session.steer(runId, msg).then(() => toast.info("已追加指令"))
                     }

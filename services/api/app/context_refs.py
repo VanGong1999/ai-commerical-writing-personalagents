@@ -79,6 +79,17 @@ def resolve_refs(session: Session, refs: list[ContextRefRequest]) -> ContextReso
         snapshot_id = None
         if project_id and not session.get(Project, project_id):
             raise HTTPException(404, '引用项目不存在')
+        # Immutable bytes do not grant continuing access to a revoked source.
+        # Still permit historical snapshots while the live source is owned.
+        if ref.kind in ('kb_doc', 'report'):
+            from .kb_access import require_document
+            if ref.kind == 'report':
+                source_report = session.get(AnalysisReport, ref.source_id, populate_existing=True)
+                if source_report is None:
+                    raise HTTPException(404, '引用报告不存在或无权访问')
+                require_document(session, source_report.doc_id)
+            else:
+                require_document(session, ref.source_id)
         if ref.snapshot_id:
             text, title, snapshot_id = _read_snapshot(session, ref)
         elif ref.kind == 'artifact':
@@ -165,6 +176,33 @@ def refs_from_evidence(evidence: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [item['ref'] for item in evidence if item.get('kind') == 'context_ref' and isinstance(item.get('ref'), dict)]
 
 
+def live_context_refs(session: Session, refs: list[dict[str, Any]], owner: str | None = None) -> list[dict[str, Any]]:
+    """Filter KB provenance using current metadata, without reopening source text.
+
+    Historical quote bytes stay immutable while the source is still owned.
+    Source deletion/revocation affects future delivery, not durable messages.
+    """
+    from .settings import get_settings
+    owner = get_settings().demo_user_id if owner is None else owner
+    direct = {r.get('sourceId') for r in refs if r.get('kind') == 'kb_doc' and isinstance(r.get('sourceId'), str)}
+    report_ids = {r.get('sourceId') for r in refs if r.get('kind') == 'report' and isinstance(r.get('sourceId'), str)}
+    reports = {}
+    # Bound SQL bind counts for very long conversations, including older SQLite.
+    def batches(values):
+        values = list(values)
+        for start in range(0, len(values), 400):
+            yield values[start:start+400]
+    for ids in batches(report_ids):
+        reports.update(session.exec(select(AnalysisReport.id, AnalysisReport.doc_id).where(AnalysisReport.id.in_(ids))).all())
+    owned = set()
+    for ids in batches(direct | set(reports.values())):
+        owned.update(session.exec(select(KnowledgeDoc.id).where(KnowledgeDoc.id.in_(ids), KnowledgeDoc.user_id == owner)).all())
+    return [ref for ref in refs if (
+        ref.get('sourceId') in owned if ref.get('kind') == 'kb_doc' else
+        reports.get(ref.get('sourceId')) in owned if ref.get('kind') == 'report' else True
+    )]
+
+
 def quoted_context(refs: list[dict[str, Any]]) -> str:
     if not refs:
         return ''
@@ -179,6 +217,8 @@ def quoted_context(refs: list[dict[str, Any]]) -> str:
 class _TurnReferences:
     conversation_id: str
     refs: list[dict[str, Any]]
+    session: Session | None = None
+    owner: str | None = None
 
 
 _turn_references: ContextVar[_TurnReferences | None] = ContextVar('context_ref_turn', default=None)
@@ -197,15 +237,18 @@ def include_turn_refs(conversation_id: str, refs: list[dict[str, Any]]) -> None:
 
 def current_turn_refs(conversation_id: str) -> list[dict[str, Any]]:
     current = _turn_references.get()
-    return list(current.refs) if current is not None and current.conversation_id == conversation_id else []
+    if current is None or current.conversation_id != conversation_id:
+        return []
+    return (live_context_refs(current.session, current.refs, current.owner)
+            if current.session is not None else list(current.refs))
 
 
 @contextmanager
-def reference_turn(conversation_id: str, claimed_events: list | None):
+def reference_turn(conversation_id: str, claimed_events: list | None, *, session: Session | None = None, owner: str | None = None):
     current = _turn_references.get()
     token = None
     if current is None or current.conversation_id != conversation_id:
-        token = _turn_references.set(_TurnReferences(conversation_id, []))
+        token = _turn_references.set(_TurnReferences(conversation_id, [], session, owner))
     try:
         for event in claimed_events or []:
             include_turn_refs(conversation_id, (event.payload or {}).get('contextRefs', []))

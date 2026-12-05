@@ -1,8 +1,10 @@
+from app.settings import get_settings
 import pytest
 from fastapi import HTTPException
 from sqlmodel import Session, select
 from app import task_daemon
 from app.db import engine, init_db
+from app.seed import DEMO_USER
 from app.models import AgentRun, Artifact, AnalysisReport, KnowledgeDoc, Project
 from app.routers.autopilot import AutopilotStartIn, launch_autopilot
 from app.routers.kb import SavedReportIn, generate_report, list_reports
@@ -12,7 +14,7 @@ from app.routers.kb import SavedReportIn, generate_report, list_reports
 def studio():
     init_db()
     with Session(engine) as db:
-        project = Project(title="fixture", format="manju", stage="S4", user_id="fixture")
+        project = Project(title="fixture", format="manju", stage="S4", user_id=DEMO_USER)
         db.add(project)
         db.commit()
         yield db, project
@@ -20,7 +22,7 @@ def studio():
 
 def test_pipeline_saves_linked_rows_once(studio):
     db, project = studio
-    doc = KnowledgeDoc(title="fixture", doc_type="book", user_id="fixture")
+    doc = KnowledgeDoc(title="fixture", doc_type="book", user_id=get_settings().demo_user_id)
     run = AgentRun(project_id=project.id, agent_id="kb.report_pipeline", input_json={"doc_id": doc.id})
     db.add_all([doc, run])
     db.commit()
@@ -72,7 +74,7 @@ def test_dispatch_verifies_approval_and_stops_dependents(studio):
 
 def test_legacy_regeneration_still_enqueues(studio, monkeypatch):
     db, _ = studio
-    doc = KnowledgeDoc(title="legacy", doc_type="book", user_id="fixture")
+    doc = KnowledgeDoc(title="legacy", doc_type="book", user_id=get_settings().demo_user_id)
     db.add(doc)
     db.commit()
     jobs = []

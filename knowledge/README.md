@@ -15,5 +15,5 @@ rsync -a /tmp/ai-writing-kb/knowledge/ ./knowledge/
 拉取后可用：
 
 ```bash
-node scripts/build-knowledge-index.mjs --check
+node scripts/knowledge/build-knowledge-index.mjs --check
 ```

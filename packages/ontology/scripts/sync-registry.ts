@@ -126,6 +126,19 @@ function build() {
   const hash = createHash("sha256").update(body).digest("hex").slice(0, 16);
   (registry as { contentHash?: string }).contentHash = hash;
   const finalBody = JSON.stringify(registry, null, 2) + "\n";
+  if (process.argv.includes("--check")) {
+    const stable = (raw: string) => {
+      const parsed = JSON.parse(raw);
+      delete parsed.generatedAt;
+      delete parsed.contentHash;
+      return JSON.stringify(parsed);
+    };
+    if (stable(readFileSync(outPath, "utf8")) !== stable(finalBody)) {
+      console.error("ontology-registry.json drift detected. Run: pnpm --filter @xiezuomanju/ontology run sync-registry");
+      process.exitCode = 1;
+    } else console.log("ontology-registry.json OK (no drift)");
+    return;
+  }
   writeFileSync(outPath, finalBody);
   console.log(
     `wrote ${outPath}\n  OT=${OBJECT_TYPES.length} LT=${LINK_TYPES.length} IT=${INTERFACES.length} VT=${valueTypes.length} Struct=${structs.length} Action=${ACTION_TYPES.length} Fn=${FUNCTIONS.length} Views=${VIEWS.length} scanned=${scanned.length}`,

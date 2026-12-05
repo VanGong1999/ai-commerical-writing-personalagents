@@ -9,8 +9,8 @@ test("old project manuscripts cannot satisfy a new run contract", async () => {
 });
 test("only explicit existing reuse references and proven successful descendants count", async () => {
   const { selectCompletionArtifacts } = await import("../src/completionArtifacts.js");
-  const artifacts = [{ id: "reused", createdByRunId: "old" }, { id: "child", created_by_run_id: "child-run" }, { id: "unrelated", createdByRunId: "other" }];
-  assert.deepEqual(selectCompletionArtifacts(artifacts, { runId: "parent", reuseArtifactIds: ["reused"], descendantRunIds: new Set(["child-run"]) }).map(a => a.id), ["reused", "child"]);
+  const artifacts = [{ id: "reused", createdByRunId: "old", version:1 }, { id: "child", created_by_run_id: "child-run" }, { id: "unrelated", createdByRunId: "other" }];
+  assert.deepEqual(selectCompletionArtifacts(artifacts, { runId: "parent", reuseArtifactIds: ["reused"], reuseArtifactVersions:{reused:1}, descendantRunIds: new Set(["child-run"]) }).map(a => a.id), ["reused", "child"]);
   assert.throws(() => selectCompletionArtifacts(artifacts, { runId: "parent", reuseArtifactIds: ["missing"] }), /复用产物/);
   assert.throws(() => selectCompletionArtifacts(artifacts, { runId: "parent", reuseArtifactIds: "reused" }), /复用产物/);
 });
@@ -65,4 +65,17 @@ test("transitive completion follows current successful child branches", async ()
       descendant_run_ids: ["grandchild", "orphan", "unrelated"] }),
   ];
   assert.deepEqual([...successfulDescendantRunIds(steps, "parent", "root-rev")], ["good", "grandchild"]);
+});
+
+test('explicit reuse pins the selected project artifact version and rejects drift', async () => {
+  const {selectCompletionArtifacts}=await import('../src/completionArtifacts.js');
+  const row={id:'selected',projectId:'p',version:2,status:'candidate',createdByRunId:'old'};
+  const scope={runId:'new',projectId:'p',reuseArtifactIds:['selected'],reuseArtifactVersions:{selected:2}};
+  assert.deepEqual(selectCompletionArtifacts([row],scope),[row]);
+  for(const changed of [{...row,version:3},{...row,projectId:'other'},{...row,deletedAt:'now'}, {...row,status:'archived'}, {...row,status:'rejected'}]){
+    assert.throws(()=>selectCompletionArtifacts([changed],scope),e=>e.code==='RUN_CONTRACT_CHANGED'&&e.retryable===false);
+  }
+  for(const versions of [undefined,{}, {selected:true}, {selected:2,extra:1}]){
+    assert.throws(()=>selectCompletionArtifacts([row],{...scope,reuseArtifactVersions:versions}),e=>e.code==='RUN_CONTRACT_CHANGED');
+  }
 });

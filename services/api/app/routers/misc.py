@@ -11,6 +11,7 @@ from sqlmodel import Session, select
 
 from ..crypto import decrypt_secret, encrypt_secret, mask_secret
 from ..db import get_session
+from ..project_lifecycle import guard_project_write, guard_artifact_write
 from ..scheduling import validate_schedule, initial_run_at
 from ..gates import check_prompt_lock
 from ..llm_service import resolve_default_model
@@ -143,6 +144,11 @@ def _memory_project_from_path(path: str) -> str | None:
     return None
 
 
+def _guard_memory_mutation(session: Session, row: MemoryFile) -> None:
+    for project_id in {row.project_id, _memory_project_from_path(row.path)} - {None}:
+        guard_project_write(session, project_id, allow_missing=True)
+
+
 @router.get("/memory/tree", response_model=list[MemoryMetaOut])
 def memory_tree(
     session: Session = Depends(get_session),
@@ -177,6 +183,63 @@ def memory_file(
     if not row:
         raise HTTPException(404, "memory file not found")
     return row
+
+
+def _paged_memory_row(session, path, project_id, agent_id, role):
+    from ..vfs import _worker_guard, VfsError
+    try:
+        _worker_guard(path, project_id, agent_id)
+    except VfsError as error:
+        raise HTTPException(403, str(error)) from error
+    require_memory_access(role, path, "read", project_id=project_id)
+    if is_context_snapshot(path):
+        raise HTTPException(404, "memory file not found")
+    row = session.get(MemoryFile, path)
+    if row is None:
+        raise HTTPException(404, "memory file not found")
+    return row
+
+
+def _memory_page_result(builder, row, **options):
+    try:
+        return builder(row, **options)
+    except ValueError as error:
+        reason = str(error)
+        raise HTTPException(409 if reason == 'memory_version_changed' else 422, reason) from error
+
+
+@router.get("/memory/page")
+def memory_page(
+    path: str, project_id: str, agent_id: str,
+    char_offset: int | None = Query(default=None, ge=0), offset: int = Query(default=0, ge=0),
+    limit: int | None = Query(default=None, ge=1), query: str | None = Query(default=None, max_length=256),
+    max_chars: int = Query(default=12000, ge=1), max_bytes: int = Query(default=8192, ge=1024, le=8192),
+    expected_hash: str | None = Query(default=None, max_length=64),
+    session: Session = Depends(get_session), x_user_role: str = Header(default="admin", alias="X-User-Role"),
+):
+    from ..memory_read_pages import memory_text_page
+    row = _paged_memory_row(session, path, project_id, agent_id, x_user_role)
+    return _memory_page_result(memory_text_page, row, char_offset=char_offset, offset=offset, limit=limit,
+                               query=query, max_chars=max_chars, max_bytes=max_bytes, expected_hash=expected_hash)
+
+
+@router.get("/memory/ledger-page")
+def memory_ledger_page(
+    path: str, project_id: str, agent_id: str,
+    query: str | None = Query(default=None, max_length=256),
+    entry_id: str | None = Query(default=None, max_length=256), entry_index: int | None = Query(default=None, ge=0),
+    status: str | None = Query(default=None, max_length=128), overdue_only: bool = False,
+    current_ep: str | None = Query(default=None, max_length=64), entry_offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=20, ge=1, le=40), text_offset: int | None = Query(default=None, ge=0),
+    text_limit: int = Query(default=2000, ge=1, le=4000), max_bytes: int = Query(default=8192, ge=1024, le=8192),
+    expected_hash: str | None = Query(default=None, max_length=64),
+    session: Session = Depends(get_session), x_user_role: str = Header(default="admin", alias="X-User-Role"),
+):
+    from ..memory_read_pages import ledger_page
+    row = _paged_memory_row(session, path, project_id, agent_id, x_user_role)
+    return _memory_page_result(ledger_page, row, query=query, entry_id=entry_id, entry_index=entry_index,
+        status=status, overdue_only=overdue_only, current_ep=current_ep, entry_offset=entry_offset,
+        limit=limit, text_offset=text_offset, text_limit=text_limit, max_bytes=max_bytes, expected_hash=expected_hash)
 
 
 @router.post("/memory/touch", response_model=MemoryMetaOut)
@@ -245,6 +308,7 @@ def delete_memory(
     row = session.get(MemoryFile, path)
     if not row:
         raise HTTPException(404, "memory file not found")
+    _guard_memory_mutation(session, row)
     if row.frozen:
         raise HTTPException(400, "file is frozen")
     if expected_hash is not None and expected_hash != (row.hash or ""):
@@ -293,6 +357,7 @@ def freeze_memory(
     row = session.get(MemoryFile, path)
     if not row:
         raise HTTPException(404, "memory file not found")
+    _guard_memory_mutation(session, row)
     row.frozen = True
     row.updated_at = utcnow()
     if not row.store_id:
@@ -329,6 +394,7 @@ def snapshot_memory(
     row = session.get(MemoryFile, body.path)
     if not row:
         raise HTTPException(404, "memory file not found")
+    _guard_memory_mutation(session, row)
     ver = MemoryVersion(
         path=body.path,
         store_id=row.store_id or resolve_store_id(body.path, project_id=row.project_id),
@@ -725,6 +791,7 @@ def save_colleague_checklist(project_id: str, run_id: str, body: dict, session: 
     from ..models import ArtifactVersion
     from .agents_catalog import _load_agent_catalog
 
+    guard_project_write(session, project_id)
     # Claim the run row before looking up its deterministic report. This also
     # serializes retries on SQLite, where SELECT FOR UPDATE has no effect.
     claimed = session.execute(update(AgentRun).where(
@@ -807,6 +874,7 @@ def approve_proposal(proposal_id: str, session: Session = Depends(get_session)) 
     project = session.get(Project, row.project_id) if row.project_id else None
     if not project:
         raise HTTPException(409, "proposal project unavailable")
+    guard_project_write(session, project.id)
     if not claimed:
         existing = session.exec(select(Job).where(
             Job.project_id == row.project_id, Job.payload["fromProposal"].as_string() == row.id
@@ -1090,6 +1158,9 @@ def create_scheduled(
         description=body.description,
         payload_template=tpl,
     )
+    if row.enabled:
+        from ..schedule_lifecycle import guard_schedule_activation
+        guard_schedule_activation(session, row)
     session.add(row)
     session.commit()
     session.refresh(row)
@@ -1116,6 +1187,10 @@ def patch_scheduled(
     row = session.get(ScheduledTask, task_id)
     if not row:
         raise HTTPException(404, "task not found")
+    will_enable = body.enabled if body and body.enabled is not None else enabled if enabled is not None else row.enabled
+    if will_enable:
+        from ..schedule_lifecycle import guard_schedule_activation
+        guard_schedule_activation(session, row)
     if body and body.cron_or_interval is not None:
         try:
             row.cron_or_interval = validate_schedule(body.cron_or_interval)

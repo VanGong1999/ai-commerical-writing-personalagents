@@ -149,15 +149,15 @@ import {
   validateMarketGenreAck,
   validateScriptFormatGate,
   validateExtendForm,
-} from "./nines-workflow";
+} from "./nines-workflow.ts";
 import {
   EpisodeOutlineBodySchema,
   PitchPackBodySchema,
   validateEpisodeOutlineHandbookRow,
   validateEp10HandbookAccept,
   validatePitchPackBody,
-} from "./entities";
-import { checkCoreHookAdoption, canStrongAdopt } from "./gates";
+} from "./entities.ts";
+import { checkCoreHookAdoption, canStrongAdopt } from "./gates.ts";
 
 function assert(cond: unknown, msg: string) {
   if (!cond) throw new Error(msg);

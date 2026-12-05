@@ -1,3 +1,4 @@
+import { appendJobText, isJobReplayReset } from "../../api/jobText";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { Badge, Button, PageHeader, Panel, toast } from "@xiezuomanju/ui";
@@ -126,6 +127,10 @@ export function ColleaguePage({ embedded = false }: { embedded?: boolean }) {
     const unsubs = activeJobIds.map((jobId) =>
       subscribeJobEvents(jobId, {
         onEvent: (ev) => {
+          if (isJobReplayReset(ev)) {
+            setLiveByJob(prev => ({...prev, [jobId]: ""}));
+            return;
+          }
           const token =
             (typeof ev.token === "string" && ev.token) ||
             (typeof ev.text === "string" && ev.text) ||
@@ -133,7 +138,7 @@ export function ColleaguePage({ embedded = false }: { embedded?: boolean }) {
           if (token) {
             setLiveByJob((prev) => ({
               ...prev,
-              [jobId]: ((prev[jobId] || "") + token).slice(-400),
+              [jobId]: appendJobText(prev[jobId] || "", ev, {maxChars:400}),
             }));
           } else if (ev.type === "status" && ev.status) {
             setLiveByJob((prev) => ({

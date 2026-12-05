@@ -1,8 +1,8 @@
 {
   "version": 3,
-  "updated": "2026-11-22",
+  "updated": "2026-12-04",
   "count": 148,
-  "generatedAt": "2026-11-22T03:50:54.594Z",
+  "generatedAt": "2026-12-04T17:13:49.700Z",
   "agents": [
     {
       "id": "orch.writing",
@@ -2211,6 +2211,7 @@
         "artifact_list",
         "prompt_render",
         "artifact_create",
+        "exchange_chain_step",
         "gate_run",
         "usage_log"
       ]
@@ -2717,6 +2718,7 @@
       "tools": [
         "artifact_list",
         "artifact_create",
+        "artifact_update",
         "gate_run",
         "usage_log"
       ]
@@ -2943,6 +2945,7 @@
         "artifact_list",
         "project_get",
         "bible_write",
+        "memory_merge",
         "bible_read",
         "artifact_create",
         "gate_run",

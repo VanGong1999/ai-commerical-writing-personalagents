@@ -125,3 +125,35 @@ export async function maybeCompact({
     },
   };
 }
+
+/** Final-request admission, after tools and late runtime instructions are known.
+ * UTF-8 bytes bound text tokenizer usage conservatively. The API independently
+ * validates the exact provider payload on every fallback/model switch.
+ */
+export async function fitRequestContext({messages, tools, budget, compact, prepare, optionalHint}) {
+  messages=prepare?.(messages) || messages;
+  const window = Number(budget?.windowTokens ?? process.env.LLM_CONTEXT_WINDOW_TOKENS ?? 32768);
+  const output = Number(budget?.outputTokens ?? process.env.LLM_CONTEXT_OUTPUT_RESERVE_TOKENS ?? 8192);
+  const margin = Number(budget?.marginTokens ?? process.env.LLM_CONTEXT_SAFETY_MARGIN_TOKENS ?? 1024);
+  const available = Math.max(0, window - output - margin);
+  const size = candidate => Buffer.byteLength(JSON.stringify({messages:providerMessages(candidate), tools,
+    model:budget?.model || '', max_tokens:output, tool_choice:'auto'}), 'utf8') + 1024 + 32*candidate.length;
+  const finish=result=>{
+    const candidate=optionalHint ? [result.messages[0],optionalHint,...result.messages.slice(1)].filter(Boolean) : result.messages;
+    const included=Boolean(optionalHint&&size(candidate)<=available);
+    return {...result,requestMessages:included?candidate:result.messages,optionalHintIncluded:included};
+  };
+  if (size(messages) <= available) return finish({messages, event:null});
+  const result = await compact();
+  result.messages=prepare?.(result.messages) || result.messages;
+  if (size(result.messages) > available) {
+    const error = new Error(`完整请求与不可裁剪证据超出上下文预算（可用 ${available}，窗口 ${window}）；原稿与引用已保留，请拆分任务或减少引用后重试。`);
+    error.code = 'context_budget_exceeded';
+    error.requestBudget = {available,estimated:size(result.messages),toolsBytes:Buffer.byteLength(JSON.stringify(tools),'utf8'),
+      messages:result.messages.map(m=>({role:m.role,bytes:Buffer.byteLength(JSON.stringify(m),'utf8'),calls:(m.tool_calls || []).map(c=>c.function?.name)}))};
+    error.retryable = false;
+    throw error;
+  }
+  return finish(result);
+}
+import {providerMessages} from './providerMessages.js';

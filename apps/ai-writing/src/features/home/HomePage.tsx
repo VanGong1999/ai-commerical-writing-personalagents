@@ -1,3 +1,4 @@
+import { appendJobText } from "../../api/jobText";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import type { ProjectFormat } from "@xiezuomanju/domain";
@@ -123,11 +124,7 @@ export function HomePage() {
         label: "mem.curator",
         inputJson: { project: last.title, stage: last.stage },
         onEvent: (ev) => {
-          const t =
-            (typeof ev.token === "string" && ev.token) ||
-            (typeof ev.text === "string" && ev.text) ||
-            "";
-          if (t) out += t;
+          out = appendJobText(out, ev);
         },
       });
       // 解析 curator YAML 契约里的 goals[].title；失败回退模板

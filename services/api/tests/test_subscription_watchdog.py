@@ -43,8 +43,12 @@ def test_history_scope_and_continuation(tmp_path):
     engine = create_engine(f"sqlite:///{tmp_path / 'history.db'}")
     SQLModel.metadata.create_all(engine)
     with Session(engine) as session:
-        conv = Conversation(user_id="test")
-        run = AgentRun(agent_id="test", status="succeeded", conversation_id=conv.id)
+        from app.models import Bot,Project
+        actor=Bot(owner_user_id="test",name="历史订阅同事",trust_level=2)
+        project=Project(id="p",user_id="test",title="历史作品",format="manju",stage="S0_SETUP")
+        session.add_all([actor,project])
+        conv = Conversation(user_id="test",bot_id=actor.id,project_id=project.id)
+        run = AgentRun(agent_id="topic.market_brief", status="succeeded", conversation_id=conv.id,project_id=project.id)
         sub = ThreadSubscription(thread_key="project:p", mode="observe", conversation_id=conv.id, run_id=run.id)
         observer = ThreadSubscription(thread_key="project:p", mode="observe", conversation_id=conv.id)
         leak = RunStep(conversation_id=conv.id, run_id=run.id, kind="watchdog", seq=1,
@@ -75,8 +79,12 @@ def test_concurrent_completion_and_stale_resume(tmp_path, mode):
     engine = create_engine(f"sqlite:///{tmp_path / 'concurrent.db'}")
     SQLModel.metadata.create_all(engine)
     with Session(engine) as session:
-        conv = Conversation(user_id="test")
-        run = AgentRun(agent_id="test", status="succeeded", conversation_id=conv.id)
+        from app.models import Bot,Project
+        actor=Bot(owner_user_id="test",name="历史订阅同事",trust_level=2)
+        project=Project(id="p",user_id="test",title="历史作品",format="manju",stage="S0_SETUP")
+        session.add_all([actor,project])
+        conv = Conversation(user_id="test",bot_id=actor.id,project_id=project.id)
+        run = AgentRun(agent_id="topic.market_brief", status="succeeded", conversation_id=conv.id,project_id=project.id)
         sub = ThreadSubscription(thread_key="project:p", mode=mode, conversation_id=conv.id, run_id=run.id)
         session.add_all([conv, run, sub])
         session.commit()
@@ -108,17 +116,23 @@ def test_concurrent_completion_and_stale_resume(tmp_path, mode):
 def test_paused_subscription_routes_after_explicit_resume(tmp_path, monkeypatch):
     from app import run_lease, task_daemon
     from app.thread_router import route_user_message
+    from app.models import Project
+    from app.seed import DEMO_USER
 
     for name in ("enqueue_job", "publish_job_event", "publish_task_event"):
         monkeypatch.setattr(task_daemon, name, lambda *args, **kwargs: None)
     engine = create_engine(f"sqlite:///{tmp_path / 'resume.db'}")
     SQLModel.metadata.create_all(engine)
     with Session(engine) as session:
-        conv = Conversation(user_id="test")
-        run = AgentRun(agent_id="test", status="paused", conversation_id=conv.id,
+        project = Project(id="p", user_id=DEMO_USER, title="Resume", format="manju", stage="S0_SETUP")
+        from app.models import Bot
+        actor=Bot(owner_user_id=DEMO_USER,name="续跑同事",trust_level=2)
+        session.add(actor)
+        conv = Conversation(user_id=DEMO_USER, project_id=project.id,bot_id=actor.id)
+        run = AgentRun(agent_id="topic.market_brief", project_id=project.id, status="paused", conversation_id=conv.id,
                        exec_checkpoint={"turn": 7})
         sub = ThreadSubscription(thread_key="project:p", conversation_id=conv.id, run_id=run.id)
-        session.add_all([conv, run, sub])
+        session.add_all([project, conv, run, sub])
         session.commit()
         scan(session, announce=False)
         assert run_lease.resume(session, run.id)["status"] == "queued"

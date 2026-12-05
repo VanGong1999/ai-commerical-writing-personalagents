@@ -5,6 +5,7 @@ import logging
 import threading
 import time
 from typing import Any, Iterator
+from uuid import uuid4
 
 from .settings import get_settings
 
@@ -251,13 +252,23 @@ def get_fleet_state(fleet_id: str) -> dict[str, Any] | None:
         return dict(row) if row else None
 
 
+_memory_event_epoch = uuid4().hex
+
+
 def poll_job_events(job_id: str, last_id: str = "0-0") -> Iterator[tuple[str, dict[str, Any]]]:
-    """Yield (stream_id, event). For Redis uses XREAD; for memory yields new events."""
+    """Exclusive queue cursor. Memory IDs carry a process epoch, never Redis IDs."""
+    import re
     settings = get_settings()
-    channel = f"{settings.job_events_channel_prefix}{job_id}"
-    stream_key = f"{channel}:stream"
+    stream_key = f"{settings.job_events_channel_prefix}{job_id}:stream"
     client = _get_redis()
+    if not re.fullmatch(r"(?:[0-9]+-[0-9]+|memory:[a-f0-9]+:[0-9]+)", last_id):
+        raise ValueError("invalid job event cursor")
     if client:
+        if last_id.startswith("memory:"):
+            yield last_id, {"type": "replay_gap", "message": "执行事件存储已切换，以下回放来自当前可用记录。"}
+            last_id = "0-0"
+        elif last_id != "0-0" and not client.xrange(stream_key, min=last_id, max=last_id, count=1):
+            yield last_id, {"type":"replay_gap", "message":"该游标的队列记录已过保留期；可用时从持久化执行步骤恢复。"}
         while True:
             rows = client.xread({stream_key: last_id}, block=500, count=20)
             if not rows:
@@ -275,13 +286,28 @@ def poll_job_events(job_id: str, last_id: str = "0-0") -> Iterator[tuple[str, di
         return
 
     index = 0
+    if last_id.startswith("memory:"):
+        _, epoch, position = last_id.split(":")
+        if epoch == _memory_event_epoch:
+            index = int(position)
+            with _lock:
+                missing = index > len(_memory_events.get(job_id, []))
+            if missing:
+                yield last_id, {"type":"replay_gap", "message":"该游标的临时记录已丢失；可用时从持久化执行步骤恢复。"}
+        else:
+            yield last_id, {"type": "replay_gap", "message": "本机临时事件已重置；保留的执行步骤仍可回放。"}
+    elif last_id != "0-0":
+        yield last_id, {"type": "replay_gap", "message": "事件存储暂不可用；以下为本机保留记录。"}
     while True:
-        batch, index = iter_memory_events_since(job_id, index)
+        with _lock:
+            events = _memory_events.get(job_id, [])
+            batch = list(enumerate(events[index:], start=index + 1))
         if not batch:
             yield last_id, {"type": "ping"}
             time.sleep(0.3)
             continue
-        for event in batch:
+        for index, event in batch:
+            last_id = f"memory:{_memory_event_epoch}:{index}"
             yield last_id, event
 
 

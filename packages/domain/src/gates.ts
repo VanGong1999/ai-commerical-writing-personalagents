@@ -1,4 +1,4 @@
-import type { CoreHookBody, GateCheck } from "./entities";
+import type { CoreHookBody, GateCheck } from "./entities.ts";
 import { checkCoreHookAdoption as checkAdoption, FRONTEND_CORE_HOOK_PROFILE } from "./gateRules.ts";
 
 export { checkLengthDecay, manuscriptLength, codepointCount, hasJsonContent, allPassed, canStrongAdopt, checkEpisodeHook, checkPromptLock, checkPromptLockHash, simpleHash } from "./gateRules.ts";

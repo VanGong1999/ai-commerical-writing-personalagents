@@ -40,7 +40,7 @@ import { TemplateMarketPanel } from "./TemplateMarketPanel";
 import { RoutinesPage } from "./RoutinesPage";
 import { colleagueBotId, flattenRoster, rosterColleagueToBot } from "./rosterBot";
 import { resolveTeamConversation, selectTeamConversation } from "./teamConversation";
-
+import { approvalResponder } from "../agent-chat/approvalResponse";
 type HomeTab = "chat" | "squads" | "fleet" | "routines" | "advanced";
 type Selection =
   | { type: "bot"; bot: Bot; colleague?: RosterColleague; conversation: Conversation | null }
@@ -258,14 +258,7 @@ export function BotsHomePage() {
     }
   };
 
-  const respond = async (approve: boolean, editedArgs?: Record<string, unknown>) => {
-    try {
-      await session.respond(approve, editedArgs);
-      toast.info(approve ? "已批准" : "已拒绝");
-    } catch (e) {
-      toast.fail(`操作失败：${e instanceof Error ? e.message : String(e)}`);
-    }
-  };
+  const respond = approvalResponder(session.respond);
 
   const onInputChange = (value: string) => {
     setInput(value);
@@ -655,7 +648,8 @@ export function BotsHomePage() {
                     pendingConfirm={session.pendingConfirm}
                     busy={session.busy}
                     botDirectory={botDirectory}
-                    onRespond={(a, edited) => void respond(a, edited)}
+                    onRefreshApproval={() => void session.refresh()}
+                    onRespond={(a, edited,id) => void respond(a, edited,id)}
                     onSteer={(runId, msg) =>
                       void session.steer(runId, msg).then(() => toast.info("已追加指令"))
                     }

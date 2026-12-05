@@ -449,6 +449,8 @@ def build_autopilot_upstream(session: Session, run: AgentRun) -> dict[str, Any]:
 
 
 def _enqueue_run(session: Session, run: AgentRun, owner: str | None = None) -> bool:
+    from .project_lifecycle import guard_project_write
+    guard_project_write(session, run.project_id)
     owner = owner or _demo_user()
     role = resolve_agent(session, run.agent_id, run.project_id, owner)
     upstream = {} if role.get("custom") else build_autopilot_upstream(session, run)

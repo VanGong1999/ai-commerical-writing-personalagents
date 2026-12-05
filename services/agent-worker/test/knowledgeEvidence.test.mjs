@@ -1,3 +1,6 @@
+import {beforeEach as beforeApiAcceptance} from 'node:test';
+import {apiProof,installApiAcceptance} from './helpers/apiAcceptance.mjs';
+beforeApiAcceptance(t=>installApiAcceptance(t));
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
@@ -229,7 +232,7 @@ test('both real group recipients keep the overall request and their own assignme
   const dir = mkdtempSync(join(tmpdir(), 'group-leaf-'));
   t.mock.method(api,'bootstrapMemoryMounts',async()=>assert.fail('private memory read'));
   for (const key of Object.keys(api)) {
-    if (typeof api[key] === 'function' && !api[key].mock) t.mock.method(api,key,async()=>[]);
+    if (key!=='getAcceptanceEnvironment' && typeof api[key] === 'function' && !api[key].mock) t.mock.method(api,key,async()=>[]);
   }
   const previous = process.env.AGENT_SESSION_ROOT;
   process.env.AGENT_SESSION_ROOT = dir;
@@ -314,4 +317,34 @@ test('lost response to owned revision is an unknown write without automatic resu
   const fetch = t.mock.method(globalThis,'fetch',async()=>{throw new TypeError('fetch failed');});
   await assert.rejects(api.reviseKnowledgeReport('r','j','a',{expectedVersion:1}), e=>e.code==='mutation_result_unknown');
   assert.equal(fetch.mock.callCount(),1);
+});
+
+test('scoped report continuation accepts its own pinned hint without widening the report source',async t=>{
+  t.mock.method(api,'listArtifacts',async()=>{throw Error('unexpected project read')});
+  t.mock.method(api,'knowledgeReports',async()=>[
+    {id:'own',version:1,bodyMarkdown:'甲'.repeat(9000),bodyJson:{agentId:'adviser',roleVersion:'v'}},
+    {id:'foreign',version:1,bodyMarkdown:'他人私有正文',bodyJson:{agentId:'other',roleVersion:'v'}},
+  ]);
+  const tools=createWritingTools({projectId:'p',jobId:'j',runId:'r',parentAgentId:'adviser',knowledge:{version:'v'},allowlist:['kb_read','done_check'],publish(){}});
+  const inspect=tools._allGated.find(t=>t.name==='artifact_list');
+  const first=JSON.parse((await inspect.execute('first',{full:true})).content[0].text);
+  const hint=first.artifacts[0].bodyCoverage.markdown.readHint;
+  assert.equal(validateArgs(hint,buildProviderTool(inspect).function.parameters).ok,true);
+  const second=JSON.parse((await inspect.execute('second',hint)).content[0].text);
+  assert.equal(second.artifacts[0].id,'own');assert.equal(second.artifacts[0].version,1);
+  const forbidden=JSON.parse((await inspect.execute('forbidden',{...hint,artifactId:'foreign'})).content[0].text);
+  assert.equal(forbidden.error,'artifact_not_found');assert.doesNotMatch(JSON.stringify(forbidden),/他人私有正文/);
+});
+
+test('knowledge metadata enforces declared exact identity and expected version',async t=>{
+ t.mock.method(api,'knowledgeOutputs',async()=>({artifacts:[{id:'r1',version:2},{id:'r2',version:1}]}));
+ t.mock.method(api,'listArtifacts',async()=>{throw Error('unexpected project read')});
+ const tools=createWritingTools({projectId:'p',jobId:'j',runId:'r',parentAgentId:'adviser',knowledge:{version:'v'},allowlist:['kb_read'],publish(){}});
+ const inspect=tools._allGated.find(t=>t.name==='artifact_list');
+ const stale=JSON.parse((await inspect.execute('stale',{artifactId:'r1',expectedVersion:1})).content[0].text);
+ assert.equal(stale.error,'artifact_version_conflict');
+ const current=JSON.parse((await inspect.execute('current',{artifactId:'r1',expectedVersion:2})).content[0].text);
+ assert.deepEqual(current.artifacts,[{id:'r1',version:2}]);
+ const missing=JSON.parse((await inspect.execute('missing',{artifactId:'absent'})).content[0].text);
+ assert.deepEqual(missing.artifacts,[]);
 });

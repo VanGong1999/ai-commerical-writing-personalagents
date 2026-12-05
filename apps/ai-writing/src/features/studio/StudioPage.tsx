@@ -1,4 +1,4 @@
-import { manuscriptAccess, restoreSynopsis } from "./manuscriptAccess";
+import { manuscriptAccess, readSynopsisDraft, writeSynopsisDraft, browserDraftStorage, isSynopsisConflict } from "./manuscriptAccess";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import type { ProjectFormat } from "@xiezuomanju/domain";
@@ -22,7 +22,7 @@ import {
 } from "@xiezuomanju/ui";
 import { Select } from "@xiezuomanju/ui";
 import { PanelRight, PanelRightClose, Rows3 } from "lucide-react";
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, formatLabel } from "../../api/client";
 import { CreationMap } from "./CreationMap";
 import { StudioOnboarding } from "./StudioOnboarding";
@@ -74,6 +74,8 @@ const FormatDeliverableWorkspace = lazy(() =>
     default: m.FormatDeliverableWorkspace,
   })),
 );
+
+const ManuscriptImportDialog=lazy(()=>import('../projects/ManuscriptImportDialog'));
 
 /** 创作台 Prompt 抽屉：按格式绑定默认模板 / Agent（禁止写死漫剧） */
 const STUDIO_PROMPT_BY_FORMAT: Record<
@@ -195,6 +197,7 @@ export function StudioPage() {
   const [flashId, setFlashId] = useState<string | null>(null);
   const [sideTab, setSideTab] = useState("agent");
   const [promptOpen, setPromptOpen] = useState(false);
+  const [importOpen,setImportOpen]=useState(false);
   const [sideCollapsed, setSideCollapsed] = useState(false);
   const [sideDrawerOpen, setSideDrawerOpen] = useState(false);
   const [railDrawerOpen, setRailDrawerOpen] = useState(false);
@@ -229,24 +232,32 @@ export function StudioPage() {
     if (project?.id === projectId && project?.stage) setStage(normalizeProjectStage(format, project.stage));
   }, [projectId, project?.id, project?.stage, format]);
 
+  const synopsisBaseline = useRef({projectId, baseLogline:""});
+  const synopsisCurrent = useRef({projectId, text:synopsis, edited:synopsisEdited});
+  synopsisCurrent.current = {projectId, text:synopsis, edited:synopsisEdited};
+  const [synopsisConflict, setSynopsisConflict] = useState(false);
   const editSynopsis = (value: string) => {
     setSynopsisEdited(true);
     setSynopsis(value);
     if (projectId) {
-      try { localStorage.setItem(`synopsis:${projectId}`, value); } catch { /* storage unavailable */ }
+      try { writeSynopsisDraft(browserDraftStorage(), projectId, {text:value, baseLogline:synopsisBaseline.current.baseLogline}); } catch { /* storage unavailable */ }
     }
   };
-  const projectLogline = project?.coverMeta?.logline?.trim() ?? "";
+  const projectLogline = project?.coverMeta?.logline ?? "";
   useEffect(() => {
+    if (synopsisBaseline.current.projectId === projectId && synopsisCurrent.current.edited) return;
     setSynopsisEdited(false);
+    setSynopsisConflict(false);
     if (!projectId) {
       setSynopsis("");
       return;
     }
     try {
-      const saved = localStorage.getItem(`synopsis:${projectId}`);
-      setSynopsis(restoreSynopsis(saved, projectLogline));
+      const saved = readSynopsisDraft(browserDraftStorage(), projectId, projectLogline);
+      synopsisBaseline.current = {projectId, baseLogline:saved.baseLogline};
+      setSynopsis(saved.text);
     } catch {
+      synopsisBaseline.current = {projectId, baseLogline:projectLogline};
       setSynopsis(projectLogline);
     }
   }, [projectId, project?.id, projectLogline]);
@@ -259,12 +270,22 @@ export function StudioPage() {
       return;
     }
     try {
-      await api.patchProject(projectId, { coverMeta: { logline: synopsis.trim() } });
-      localStorage.setItem(`synopsis:${projectId}`, synopsis);
+      const saved = synopsis.trim();
+      await api.patchProject(projectId, { coverMeta: { logline: saved }, expectedLogline: synopsisBaseline.current.baseLogline });
+      if (synopsisCurrent.current.projectId === projectId) {
+        synopsisBaseline.current = {projectId, baseLogline:saved};
+        writeSynopsisDraft(browserDraftStorage(), projectId, {text:synopsisCurrent.current.text, baseLogline:saved});
+        setSynopsisConflict(false);
+        if (synopsisCurrent.current.text === synopsis) setSynopsisEdited(false);
+      }
       qc.invalidateQueries({ queryKey: ["project", projectId] });
       toast.ok("已保存一句话梗概");
     } catch (e) {
-      toast.fail(e instanceof Error ? e.message : "保存失败");
+      if (isSynopsisConflict(e)) {
+        setSynopsisConflict(true);
+        void qc.invalidateQueries({ queryKey:["project", projectId] });
+        toast.fail("梗概存档已变化，本地草稿已保留，请对比后再保存");
+      } else toast.fail(e instanceof Error ? e.message : "保存失败");
     }
   }, [projectId, synopsis, qc]);
 
@@ -1173,6 +1194,7 @@ export function StudioPage() {
       data-side-collapsed={sideCollapsed ? "true" : "false"}
       data-rail-open={railDrawerOpen ? "true" : "false"}
     >
+      {importOpen&&<Suspense fallback={<div role="status">加载导入向导…</div>}><ManuscriptImportDialog open={importOpen} onOpenChange={setImportOpen} initialProject={project}/></Suspense>}
       <aside className="studio__rail">{railContent}</aside>
 
       <main className="studio__main">
@@ -1222,7 +1244,17 @@ export function StudioPage() {
                 label={agentBusy ? "生成中" : deliverableDone[deliverable] ? "已完成" : "编辑中"}
               />
               {synopsisDirty ? (
-                <StatusBadge tone="warn" label={synopsisEdited ? "梗概未保存" : "本地梗概草稿"} />
+                <><StatusBadge tone="warn" label={synopsisEdited ? "梗概未保存" : "本地梗概草稿"} />
+                {synopsisConflict && <details open>
+                  <summary>梗概版本冲突 · 本地草稿已保留</summary>
+                  <p>当前存档</p><pre>{projectLogline}</pre>
+                  <p>本地草稿</p><pre>{synopsis}</pre>
+                  <Button onClick={() => {
+                    synopsisBaseline.current = {projectId, baseLogline:projectLogline};
+                    if (projectId) writeSynopsisDraft(browserDraftStorage(), projectId, {text:synopsis, baseLogline:projectLogline});
+                    setSynopsisConflict(false);
+                  }}>已核对，允许用本地稿替换此版</Button>
+                </details>}</>
               ) : null}
             </div>
             <div className="studio-toolbar__sub">
@@ -1234,6 +1266,7 @@ export function StudioPage() {
             </div>
           </div>
           <div className="studio-toolbar__actions">
+            <Button onClick={()=>setImportOpen(true)}>导入作品</Button>
             <span className="studio-token">
               <TokenChip used={project?.tokenUsed} estimate={15000} />
             </span>

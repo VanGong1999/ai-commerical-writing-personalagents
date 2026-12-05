@@ -37,6 +37,10 @@ def get_gateway() -> LLMGateway:
         s = get_settings()
         _gateway = LLMGateway(
             GatewaySettings(
+                llm_context_window_tokens=s.llm_context_window_tokens,
+                llm_model_context_windows=s.llm_model_context_windows,
+                llm_context_output_reserve_tokens=s.llm_context_output_reserve_tokens,
+                llm_context_safety_margin_tokens=s.llm_context_safety_margin_tokens,
                 minimax_api_key=s.effective_minimax_api_key,
                 minimax_base_url=s.effective_minimax_base_url,
                 minimax_model=s.effective_minimax_model,
@@ -210,6 +214,12 @@ def resolve_default_model() -> str:
     return settings.effective_minimax_model
 
 
+def resolve_context_budget(max_tokens: int | None = None) -> dict[str, Any]:
+    from llm_gateway.budget import request_budget
+    model = resolve_default_model()
+    return {"model": model, **request_budget(get_settings(), model, max_tokens)}
+
+
 def _fallbacks_for(primary_base: str | None, primary_id: str | None) -> list[dict[str, Any]]:
     from . import llm_governor
 
@@ -228,6 +238,38 @@ def _fallbacks_for(primary_base: str | None, primary_id: str | None) -> list[dic
         if len(out) >= 2:
             break
     return out
+
+
+def _chat_messages(messages: list[dict[str, Any]]) -> list[ChatMessage]:
+    return [ChatMessage(role=m["role"],content=m.get("content"),tool_calls=m.get("tool_calls"),
+        tool_call_id=m.get("tool_call_id"),name=m.get("name"),
+        reasoning_content=m.get("reasoning_content"),reasoning_details=m.get("reasoning_details")) for m in messages]
+
+
+def personal_request_meter(*,model,tools,max_tokens,input_tokens,tool_choice="auto"):
+    """Fit optional hints against actual payloads, preserving viable fallbacks."""
+    from llm_gateway.budget import request_budget
+    from . import llm_governor
+    gateway=get_gateway()
+    primary=_primary_route()
+    fallbacks=_fallbacks_for(primary['base_url'],primary.get('provider_id')) if primary else []
+    if primary and primary.get('provider_id') and llm_governor.provider_in_cooldown(str(primary['provider_id'])) and fallbacks:
+        primary,*fallbacks=fallbacks
+        model=primary['model']
+        input_tokens=min(input_tokens,request_budget(gateway.settings,model,max_tokens)['inputTokens'])
+    url=primary['base_url'] if primary else ''
+    def measure(messages,route_model=model,route_url=url):
+        return gateway.estimate_chat_request_tokens(_chat_messages(messages),resolved_model=route_model,url=route_url,
+            temperature=.2,max_tokens=max_tokens,tools=tools,tool_choice=tool_choice,extra_body=None)
+    def optional_fits(base,candidate):
+        if measure(candidate)>input_tokens:return False
+        for route in fallbacks:
+            allowance=request_budget(gateway.settings,route['model'],max_tokens)['inputTokens']
+            # Do not sacrifice a usable primary for an already unusable fallback.
+            if (measure(base,route['model'],route['base_url'])<=allowance
+                    and measure(candidate,route['model'],route['base_url'])>allowance):return False
+        return True
+    return measure,optional_fits,input_tokens
 
 
 async def chat_completion(
@@ -296,18 +338,7 @@ async def chat_completion(
         else:
             fbs = _fallbacks_for(base_url, None)
 
-        parsed = [
-            ChatMessage(
-                role=m["role"],  # type: ignore[arg-type]
-                content=m.get("content"),
-                tool_calls=m.get("tool_calls"),
-                tool_call_id=m.get("tool_call_id"),
-                name=m.get("name"),
-                reasoning_content=m.get("reasoning_content"),
-                reasoning_details=m.get("reasoning_details"),
-            )
-            for m in messages
-        ]
+        parsed = _chat_messages(messages)
         def record_quota(error: RateLimitedError) -> None:
             if error.provider_id:
                 llm_governor.set_provider_cooldown(error.provider_id, error.retry_after_s, quota=True)

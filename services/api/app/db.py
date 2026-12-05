@@ -84,6 +84,8 @@ def init_db() -> None:
     _migrate_sqlite_columns()
     with engine.begin() as connection:
         if engine.dialect.name == "postgresql":
+            connection.exec_driver_sql("ALTER TABLE project ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMP")
+            connection.exec_driver_sql("ALTER TABLE artifact ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMP")
             connection.exec_driver_sql("ALTER TABLE agentrun ADD COLUMN IF NOT EXISTS knowledge_role_version VARCHAR")
             connection.exec_driver_sql("ALTER TABLE bot ADD COLUMN IF NOT EXISTS execution JSON NOT NULL DEFAULT '{}'")
             connection.exec_driver_sql("ALTER TABLE agentevent ADD COLUMN IF NOT EXISTS owner_token VARCHAR")
@@ -118,6 +120,8 @@ def _migrate_sqlite_columns() -> None:
     if not _settings.is_sqlite:
         return
     statements = [
+        "ALTER TABLE project ADD COLUMN deleted_at DATETIME",
+        "ALTER TABLE artifact ADD COLUMN deleted_at DATETIME",
         "ALTER TABLE dreamchange ADD COLUMN candidate_key TEXT",
         "ALTER TABLE dreamchange ADD COLUMN provenance JSON",
         "CREATE UNIQUE INDEX IF NOT EXISTS ix_dreamchange_candidate_key ON dreamchange(candidate_key)",

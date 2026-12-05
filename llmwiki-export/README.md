@@ -16,8 +16,8 @@ rsync -a /tmp/ai-writing-kb/llmwiki-export/ ./llmwiki-export/
 需先准备好 `knowledge/`（见 [`../knowledge/README.md`](../knowledge/README.md)），再执行：
 
 ```bash
-node scripts/llmwiki-export.mjs --out llmwiki-export --force
-node scripts/llmwiki-export.mjs check --out llmwiki-export
+node scripts/knowledge/llmwiki-export.mjs --out llmwiki-export --force
+node scripts/knowledge/llmwiki-export.mjs check --out llmwiki-export
 ```
 
 将 `raw/` 交给 LLM Wiki 的 raw/ingest 流程；先阅读生成后的 `reports/content-boundaries.md`。

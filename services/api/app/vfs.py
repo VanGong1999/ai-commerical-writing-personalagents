@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -16,6 +17,7 @@ from .models import (
     AnalysisReport,
     Artifact,
     ArtifactVersion,
+    Project,
     KnowledgeDoc,
     MemoryFile,
     utcnow,
@@ -27,6 +29,7 @@ from .memory_service import (
     memory_hash,
     is_context_snapshot,
 )
+from .project_lifecycle import guard_project_write, guard_artifact_write
 from .seed import DEMO_USER
 from . import directory_mounts
 
@@ -122,6 +125,10 @@ def ls(session: Session, path: str = "/", *, project_id: str | None = None, agen
         raise VfsError("引用快照不能通过文件工具访问", code="not_found")
     entries: list[dict[str, Any]] = []
     _worker_guard(path, project_id, agent_id, directory=True)
+    if path.startswith("/projects/"):
+        parent = session.get(Project, path.split("/")[2])
+        if parent and parent.deleted_at is not None:
+            return []
     if project_id is not None:
         roots = {
             "/": [f"/projects/{project_id}", "/memories/org", "/memories/user/preferences.md", "/kb", "/files"],
@@ -251,9 +258,7 @@ def ls(session: Session, path: str = "/", *, project_id: str | None = None, agen
         return sorted(entries, key=lambda e: (e["type"] != "dir", e["name"]))
 
     if path == "/projects":
-        from .models import Project
-
-        projects = list(session.exec(select(Project)).all())
+        projects = list(session.exec(select(Project).where(Project.deleted_at.is_(None))).all())
         return [{"name": p.id, "type": "dir", "path": f"/projects/{p.id}", "title": p.title} for p in projects]
 
     m = re.match(r"^/projects/([^/]+)$", path)
@@ -265,7 +270,7 @@ def ls(session: Session, path: str = "/", *, project_id: str | None = None, agen
 
     m = re.match(r"^/projects/([^/]+)/artifacts$", path)
     if m:
-        arts = list(session.exec(select(Artifact).where(Artifact.project_id == m.group(1))).all())
+        arts = list(session.exec(select(Artifact).where(Artifact.project_id == m.group(1), Artifact.deleted_at.is_(None))).all())
         types = sorted({a.type for a in arts})
         return [{"name": t, "type": "dir", "path": f"{path}/{t}"} for t in types]
 
@@ -273,7 +278,7 @@ def ls(session: Session, path: str = "/", *, project_id: str | None = None, agen
     if m:
         arts = list(
             session.exec(
-                select(Artifact).where(Artifact.project_id == m.group(1), Artifact.type == m.group(2))
+                select(Artifact).where(Artifact.project_id == m.group(1), Artifact.type == m.group(2), Artifact.deleted_at.is_(None))
             ).all()
         )
         out = []
@@ -283,7 +288,7 @@ def ls(session: Session, path: str = "/", *, project_id: str | None = None, agen
                 {
                     "name": f"{safe}.md",
                     "type": "file",
-                    "path": f"{path}/{safe}.md",
+                    "path": f"{path}/{a.id}.md",
                     "artifactId": a.id,
                     "title": a.title,
                 }
@@ -325,15 +330,17 @@ def _read_artifact(session: Session, path: str) -> tuple[str, dict[str, Any]]:
     if not m:
         raise VfsError("产物路径无效", code="not_found")
     pid, atype, _name = m.group(1), m.group(2), m.group(3)
-    arts = list(session.exec(select(Artifact).where(Artifact.project_id == pid, Artifact.type == atype)).all())
-    # 按 title 模糊匹配
-    for a in arts:
-        safe = re.sub(r"[^\w\u4e00-\u9fff\-]+", "_", a.title)[:40] or a.id[:8]
-        if path.endswith(f"/{safe}.md") or a.id in path:
-            return a.body_markdown or "", {"artifactId": a.id, "title": a.title, "type": a.type}
-    if arts:
-        a = arts[0]
+    project = session.get(Project, pid)
+    if project and project.deleted_at is not None:
+        raise VfsError("项目已移至回收站", code="not_found")
+    arts = list(session.exec(select(Artifact).where(Artifact.project_id == pid, Artifact.type == atype, Artifact.deleted_at.is_(None))).all())
+    exact = [a for a in arts if a.id == _name]
+    matches = exact or [a for a in arts if (re.sub(r"[^\w\u4e00-\u9fff\-]+", "_", a.title)[:40] or a.id[:8]) == _name]
+    if len(matches) == 1:
+        a = matches[0]
         return a.body_markdown or "", {"artifactId": a.id, "title": a.title, "type": a.type}
+    if len(matches) > 1:
+        raise VfsError("产物标题不唯一，请使用 artifactId.md", code="ambiguous")
     raise VfsError("找不到产物", code="not_found")
 
 
@@ -343,6 +350,9 @@ def read(
     *,
     offset: int = 1,
     limit: int | None = None,
+    char_offset: int | None = None,
+    max_chars: int | None = None,
+    expected_hash: str | None = None,
     project_id: str | None = None,
     agent_id: str | None = None,
 ) -> dict[str, Any]:
@@ -382,7 +392,7 @@ def read(
         target = _workspace_resolve(path)
         if not target.exists() or not target.is_file():
             raise VfsError(f"文件不存在：{path}", code="not_found")
-        content = target.read_text(encoding="utf-8", errors="replace")
+        content = target.read_bytes().decode("utf-8", errors="replace")
     elif path.startswith("/runs/"):
         from .models import AgentRun, ThreadSubscription
 
@@ -461,20 +471,43 @@ def read(
     else:
         raise VfsError(f"不可读路径：{path}", code="not_found")
 
-    lines = content.splitlines()
+    content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    if expected_hash is not None and expected_hash != content_hash:
+        raise VfsError("文件版本已变化，请重新定位后读取", code="conflict")
+    if char_offset is not None and char_offset < 0:
+        raise VfsError("char_offset 必须大于等于 0", code="bad_offset")
+    if max_chars is not None and max_chars < 1:
+        raise VfsError("max_chars 必须大于 0", code="bad_limit")
+    # Legacy unscoped UI callers retain full reads. Every worker read is bounded,
+    # including files containing a single enormous line.
+    cap = min(max_chars or 12000, 12000) if project_id is not None else max_chars
+    lines = content.splitlines(keepends=True)
     start = max(1, int(offset or 1))
-    end = len(lines) if limit is None else min(len(lines), start - 1 + max(0, int(limit)))
-    sliced = lines[start - 1 : end]
-    numbered = "\n".join(f"{i}|{line}" for i, line in enumerate(sliced, start=start))
-    return {
-        "path": path,
-        "content": numbered,
-        "raw": content if path.startswith("/files/") and start == 1 and limit is None else "\n".join(sliced),
-        "totalLines": len(lines),
-        "offset": start,
-        "limit": limit,
-        **{k: v for k, v in meta.items() if k != "path"},
-    }
+    begin = char_offset if char_offset is not None else sum(map(len, lines[:start - 1]))
+    begin = min(begin, len(content))
+    line_end = len(content) if limit is None or char_offset is not None else sum(map(len, lines[:start - 1 + max(0, int(limit))]))
+    end = min(line_end, begin + cap) if cap is not None else line_end
+    end = max(begin, end)
+    start_line = len(content[:begin].splitlines()) + (0 if begin and not content[:begin].endswith(('\n', '\r')) else 1)
+    def build(stop):
+        raw = content[begin:stop]
+        numbered = "\n".join(f"{i}|{line}" for i, line in enumerate(raw.splitlines(), start=start_line))
+        return {
+            "path": path, "content": numbered, "raw": raw,
+            "totalLines": len(lines), "offset": start_line, "limit": limit,
+            "charOffset": begin, "endCharOffset": stop,
+            "nextCharOffset": stop if stop < len(content) else None,
+            "truncated": stop < len(content), "totalChars": len(content),
+            "offsetUnit": "unicode_codepoint", "contentHash": content_hash,
+            **{k: v for k, v in meta.items() if k != "path"},
+        }
+    if project_id is not None:
+        from .memory_read_pages import _fit_text
+        try:
+            return _fit_text(content, begin, end, build, 8192)
+        except ValueError as error:
+            raise VfsError(str(error), code="bad_limit") from error
+    return build(end)
 
 
 def write(
@@ -502,6 +535,7 @@ def write(
         m = re.match(r"^/memories/projects/([^/]+)/", path)
         if m:
             project_id = m.group(1)
+            guard_project_write(session, project_id, allow_missing=True)
         try:
             result = cas_write_memory(
                 session,
@@ -533,11 +567,18 @@ def write(
         if not m:
             raise VfsError("产物路径无效", code="bad_path")
         pid, atype, name = m.group(1), m.group(2), m.group(3)
+        guard_project_write(session, pid)
         title = name.replace("_", " ")
         arts = list(session.exec(select(Artifact).where(Artifact.project_id == pid, Artifact.type == atype)).all())
-        art = next((a for a in arts if (re.sub(r"[^\w\u4e00-\u9fff\-]+", "_", a.title)[:40] or a.id[:8]) == name), None)
+        matches = [a for a in arts if a.id == name]
+        if not matches:
+            matches = [a for a in arts if (re.sub(r"[^\w\u4e00-\u9fff\-]+", "_", a.title)[:40] or a.id[:8]) == name]
+        if len(matches) > 1:
+            raise VfsError("产物标题不唯一，请使用 artifactId.md", code="ambiguous")
+        art = matches[0] if matches else None
         from .routers.projects import _capture_baseline, _snapshot_version, _record_content_edit
         if art:
+            guard_artifact_write(session, art)
             from .ontology.runtime import sync_artifact_to_object
             previous_version = art.version
             content_changed = art.body_markdown != content
@@ -645,11 +686,20 @@ def grep(
     def _scan_file(fpath: str, content: str) -> None:
         if glob and not fnmatch.fnmatch(Path(fpath).name, glob):
             return
-        for i, line in enumerate(content.splitlines(), start=1):
-            if rx.search(line):
-                hits.append({"path": fpath, "line": i, "text": line[:200]})
+        content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        base = 0
+        for i, full_line in enumerate(content.splitlines(keepends=True), start=1):
+            line = full_line.rstrip("\r\n")
+            match = rx.search(line)
+            if match:
+                snippet_start = max(0, match.start() - 80)
+                hits.append({"path": fpath, "line": i, "text": line[snippet_start:snippet_start + 200],
+                             "column": match.start() + 1, "charOffset": base + match.start(),
+                             "endCharOffset": base + match.end(), "snippetCharOffset": base + snippet_start,
+                             "offsetUnit": "unicode_codepoint", "contentHash": content_hash})
                 if len(hits) >= max_hits:
                     return
+            base += len(full_line)
 
     def _walk(p: str) -> None:
         nonlocal visited
@@ -661,7 +711,8 @@ def grep(
         except VfsError:
             # 可能是文件
             try:
-                data = read(session, p, project_id=project_id, agent_id=agent_id)
+                _worker_guard(p, project_id, agent_id)
+                data = read(session, p)
                 _scan_file(p, data.get("raw") or "")
             except VfsError:
                 return
@@ -671,7 +722,8 @@ def grep(
                 _walk(e["path"])
             else:
                 try:
-                    data = read(session, e["path"], project_id=project_id, agent_id=agent_id)
+                    _worker_guard(e["path"], project_id, agent_id)
+                    data = read(session, e["path"])
                     _scan_file(e["path"], data.get("raw") or "")
                 except VfsError:
                     continue
@@ -698,11 +750,10 @@ def find(session: Session, path: str = "/", *, glob_pat: str = "**/*", max_hits:
         try:
             entries = ls(session, p, project_id=project_id, agent_id=agent_id)
         except VfsError:
-            if p == "/files" or p.startswith("/files/"):
-                try:
-                    read(session, p, project_id=project_id, agent_id=agent_id)
-                except VfsError:
-                    return
+            try:
+                read(session, p, max_chars=1, project_id=project_id, agent_id=agent_id)
+            except VfsError:
+                return
             if fnmatch.fnmatch(Path(p).name, glob_pat.replace("**/", "")):
                 found.append(p)
             return

@@ -30,7 +30,8 @@ def context():
         s.add_all([p, art, conv])
         s.commit()
         def call(name, **args):
-            return asyncio.run(_execute_supervisor_tool(name, {"artifact_id": art.id, **args}, s, conv))[1]
+            target={"artifact_id":art.id} if name in {'read_artifact','save_artifact','adopt_artifact','rollback_artifact','list_artifact_versions'} else {}
+            return asyncio.run(_execute_supervisor_tool(name, {**target, **args}, s, conv))[1]
         yield s, art, conv, call
     engine.dispose()
 
@@ -176,11 +177,73 @@ def test_confirmation_receives_effective_batch_mode(mode, expected, wrapper):
     assert normalized["mode"] == expected
 
 
-def test_read_typical_chapter_in_one_page(context):
+def test_read_typical_chapter_uses_byte_bounded_continuous_pages(context):
     s, art, conv, call = context
     art.body_markdown = '正文' * 1000
     s.add(art)
     s.commit()
     page = call('read_artifact')
-    assert page['bodyMarkdown'] == art.body_markdown
-    assert page['nextOffset'] is None
+    from app.personal_read_pages import encoded
+    content=page['bodyMarkdown']
+    while page['nextReadHint'] is not None:
+        assert len(encoded(page).encode())<=6000
+        page=call('read_artifact',**{k:v for k,v in page['nextReadHint'].items() if k!='artifact_id'})
+        content+=page['bodyMarkdown']
+    assert content==art.body_markdown
+    assert len(encoded(page).encode())<=6000
+
+
+def test_read_artifact_unicode_budget_versioned_hints_and_literal_tail(context):
+    import json
+    from app.personal_read_pages import encoded
+    s, art, conv, call = context
+    art.body_markdown = '中😀文段。' * 10000 + '尾针LOCATE43' + '尾部' * 3000
+    s.add(art); s.commit()
+    first = call('read_artifact')
+    assert len(encoded(first).encode()) <= 6000
+    assert first['offsetUnit'] == 'unicode_codepoint'
+    assert first['endCharOffset'] == len(first['bodyMarkdown'])
+    assert first['nextReadHint']['expectedVersion'] == 1
+    located = call('read_artifact', query='尾针LOCATE43', limit=100)
+    assert located['matchCharOffset'] == 50000
+    assert '尾针LOCATE43' in located['bodyMarkdown']
+    following = call('read_artifact', **{k:v for k,v in first['nextReadHint'].items() if k!='artifact_id'})
+    assert following['offset'] == first['endCharOffset']
+    old_hint = first['nextReadHint']
+    art.version = 2; art.body_markdown = '新版本秘密'; s.add(art); s.commit()
+    stale = call('read_artifact', **{k:v for k,v in old_hint.items() if k!='artifact_id'})
+    assert stale['error'] == 'artifact_version_conflict'
+    assert '新版本秘密' not in json.dumps(stale, ensure_ascii=False)
+    assert call('read_artifact', expectedVersion=True)['error']
+
+
+def test_recycled_project_or_artifact_is_not_a_read_source(context):
+    from app.models import utcnow
+    s, art, conv, call = context
+    art.deleted_at=utcnow();s.add(art);s.commit()
+    assert call('read_artifact')['error']
+    art.deleted_at=None;s.add(art);s.commit()
+    project=s.get(Project,conv.project_id);project.deleted_at=utcnow();s.add(project);s.commit()
+    assert call('read_artifact')['error']
+
+
+def test_query_budget_never_claims_a_hit_whose_literal_is_truncated(context):
+    from app.personal_read_pages import encoded
+    s, art, conv, call=context
+    query='\x01'*255+'识'
+    art.title='😀'*160
+    art.body_markdown='\x02'*80+query+'尾部'*100
+    s.add(art);s.commit()
+    result=call('read_artifact',query=query)
+    assert len(encoded(result).encode())<=6000
+    assert result.get('matched') is True
+    assert query in result['bodyMarkdown']
+    assert result['endCharOffset']>=result['matchEndCharOffset']
+
+
+def test_invalid_unicode_scope_returns_a_bounded_error(context):
+    import json
+    s, art, conv, call=context
+    result=call('read_artifact',project_id='\ud800')
+    assert result.get('error')
+    assert len(json.dumps(result,ensure_ascii=False,separators=(',',':')).encode())<=6000

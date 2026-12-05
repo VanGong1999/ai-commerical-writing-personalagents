@@ -37,7 +37,7 @@ def owns_bot(bot, owner):
 
 def owned_project(session, project_id, owner):
     project = session.get(Project, project_id, populate_existing=True) if project_id else None
-    if not project or project.user_id != owner:
+    if not project or project.user_id != owner or project.deleted_at is not None:
         raise HTTPException(404, "项目不存在或无权使用")
     return project
 

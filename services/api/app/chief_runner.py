@@ -92,7 +92,12 @@ async def run_conversation_turns(
             if turn:
                 session.info["feishu_reply_turn"] = turn
             async with maintain_owner(session, conversation_id):
-                reply = await _run_supervisor(session, conv, _emit, claimed_events=events)
+                from .personal_agent.confirmations.subscriptions import present_subscription_requests
+                reply=await present_subscription_requests(session,conv,events,_emit)
+                if reply is None:reply = await _run_supervisor(session, conv, _emit, claimed_events=events)
+                elif ordinary := [ev for ev in events if not ev.payload.get('requestedDispatch')]:
+                    extra=await _run_supervisor(session,conv,_emit,claimed_events=ordinary)
+                    if extra:reply+='\n'+extra
                 if turn and not turn.sealed:
                     turn.finish(session, conv, reply, processing_for_owner(session, conv.id))
                     session.flush()

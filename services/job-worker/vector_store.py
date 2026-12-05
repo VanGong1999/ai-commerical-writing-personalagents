@@ -1,10 +1,16 @@
 from __future__ import annotations
 
 import logging
+import json
 from typing import Any
 
 from app.llm_service import get_gateway
 from app.settings import get_settings
+from embedding_space import embed_texts, collection_name, clip_utf8
+from kb_retrieval import query_matches_fields
+from upload_vector_authority import snapshot, admitted
+from app.job_worker_lease import WorkerLeaseLost
+from app.kb_work_scope import KbSourceRevoked
 
 logger = logging.getLogger("vector_store")
 
@@ -42,31 +48,35 @@ def _local_embed(texts: list[str], dim: int = 64) -> list[list[float]]:
     return out
 
 
-async def upsert_chunks(doc_id: str, chunks: list[str]) -> None:
+async def upsert_chunks(doc_id: str, chunks: list[str], *, guard=None, content_hash=None) -> dict:
     if not chunks:
-        return
-    gateway = get_gateway()
-    try:
-        vectors = await gateway.embed(chunks)
-        if not vectors or not vectors[0] or len(vectors[0]) < 8:
-            raise RuntimeError("embed dim too small")
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("embed failed, using local hash embed: %s", exc)
-        vectors = _local_embed(chunks)
+        return {"count":0,"backend":"none"}
+    source=snapshot(doc_id)
+    version=content_hash or source.source_hash
+    if not version:raise WorkerLeaseLost('Uploaded source has no content version; ingest first')
+    def check():
+        if guard:guard()
+        source.check()
+    batch = await embed_texts(chunks,guard=check)
+    check()
+    vectors = batch.vectors
+    receipt = {'count':len(chunks),'embedding':batch.receipt()}
 
     if _use_milvus():
         try:
             from pymilvus import Collection, CollectionSchema, DataType, FieldSchema, utility
 
             s = get_settings()
-            name = s.milvus_collection
+            name = collection_name(s.milvus_collection+"_source_v2",batch.space_id)
             dim = len(vectors[0]) if vectors and vectors[0] else 8
             if not utility.has_collection(name):
                 fields = [
-                    FieldSchema(name="id", dtype=DataType.VARCHAR, is_primary=True, max_length=64),
+                    FieldSchema(name="id", dtype=DataType.VARCHAR, is_primary=True, max_length=128),
                     FieldSchema(name="doc_id", dtype=DataType.VARCHAR, max_length=64),
                     FieldSchema(name="text", dtype=DataType.VARCHAR, max_length=2000),
                     FieldSchema(name="embedding", dtype=DataType.FLOAT_VECTOR, dim=dim),
+                    FieldSchema(name="user_id", dtype=DataType.VARCHAR, max_length=96),
+                    FieldSchema(name="content_hash", dtype=DataType.VARCHAR, max_length=64),
                 ]
                 schema = CollectionSchema(fields, description="kb chunks")
                 col = Collection(name, schema)
@@ -76,68 +86,81 @@ async def upsert_chunks(doc_id: str, chunks: list[str]) -> None:
                 )
             else:
                 col = Collection(name)
-            ids = [f"{doc_id}_{i}" for i in range(len(chunks))]
-            col.insert([ids, [doc_id] * len(chunks), [c[:1900] for c in chunks], vectors])
+            import hashlib
+            prefix=doc_id+'_'+hashlib.sha256(source.owner.encode()).hexdigest()[:6]+'_'+version[:12]
+            ids = [f"{prefix}_{i}" for i in range(len(chunks))]
+            check()
+            col.upsert([ids, [doc_id] * len(chunks), [clip_utf8(c,1900) for c in chunks], vectors,
+                        [source.owner]*len(chunks),[version]*len(chunks)])
             col.flush()
-            return
+            check()
+            _MEMORY.pop(doc_id,None)
+            return {**receipt,'backend':'milvus'}
+        except (WorkerLeaseLost,KbSourceRevoked):
+            raise
         except Exception as exc:  # noqa: BLE001
             logger.warning("milvus upsert failed: %s", exc)
 
+    check()
     _MEMORY[doc_id] = [
-        {"id": f"{doc_id}_{i}", "text": chunks[i], "embedding": vectors[i]}
+        {"id": f"{doc_id}_{i}", "text": chunks[i], "embedding": vectors[i], "spaceId":batch.space_id, "user_id":source.owner,"content_hash":version}
         for i in range(len(chunks))
     ]
+    return {**receipt,'backend':'memory'}
 
 
 def delete_chunks(doc_id: str) -> None:
     """按 doc_id 清理向量：Milvus 删除 + 内存回退删除。失败不抛出，仅记日志。"""
     try:
-        from pymilvus import Collection
+        from pymilvus import Collection, utility
 
         s = get_settings()
-        col = Collection(s.milvus_collection)
-        col.delete(f'doc_id == "{doc_id}"')
-        col.flush()
+        for name in utility.list_collections(timeout=10):
+            if name==s.milvus_collection or name.startswith(s.milvus_collection+'__'):
+                col=Collection(name)
+                col.delete('doc_id == '+json.dumps(doc_id))
+                col.flush()
     except Exception as exc:  # noqa: BLE001
         logger.info("milvus delete skipped: %s", exc)
     _MEMORY.pop(doc_id, None)
 
 
-async def search_chunks(query: str, limit: int = 8) -> list[dict[str, Any]]:
-    gateway = get_gateway()
-    try:
-        qvec = (await gateway.embed([query]))[0]
-        if not qvec or len(qvec) < 8:
-            raise RuntimeError("bad query embed")
-    except Exception:
-        qvec = _local_embed([query])[0]
-
+async def search_chunks(query: str, limit: int = 8, *, owner_id=None) -> list[dict[str, Any]]:
+    owner_id=owner_id or get_settings().demo_user_id
+    batch=await embed_texts([query])
+    qvec=batch.vectors[0]
     if _use_milvus():
         try:
             from pymilvus import Collection
 
             s = get_settings()
-            col = Collection(s.milvus_collection)
+            col = Collection(collection_name(s.milvus_collection+"_source_v2",batch.space_id))
             col.load()
             res = col.search(
                 [qvec],
                 "embedding",
                 param={"metric_type": "L2", "params": {"nprobe": 10}},
-                limit=limit,
-                output_fields=["doc_id", "text"],
+                limit=min(160,limit*4),expr='user_id == '+json.dumps(owner_id),
+                output_fields=["doc_id", "text","user_id","content_hash"],
             )
             hits: list[dict[str, Any]] = []
-            for batch in res:
-                for hit in batch:
+            for result_batch in res:
+                for hit in result_batch:
+                    if batch.mode=='local_hash' and not query_matches_fields(query,[hit.entity.get('text') or '']):
+                        continue
                     hits.append(
                         {
                             "id": hit.id,
                             "docId": hit.entity.get("doc_id"),
                             "text": hit.entity.get("text"),
                             "score": float(hit.distance),
+                            "embedding":batch.receipt(),
+                            "_owner":hit.entity.get('user_id'),"contentHash":hit.entity.get('content_hash'),
                         }
                     )
-            return hits
+            allowed=admitted(hits,owner_id)
+            if allowed:
+                return [{key:value for key,value in hit.items() if key!='_owner'} for hit in allowed[:limit]]
         except Exception as exc:  # noqa: BLE001
             logger.info("milvus search failed: %s", exc)
 
@@ -146,9 +169,13 @@ async def search_chunks(query: str, limit: int = 8) -> list[dict[str, Any]]:
     for doc_id, rows in _MEMORY.items():
         for row in rows:
             emb = row["embedding"]
+            if row.get("spaceId")!=batch.space_id or len(emb)!=batch.dimension:
+                continue
+            if batch.mode=='local_hash' and not query_matches_fields(query,[row['text']]):
+                continue
             dist = sum((a - b) ** 2 for a, b in zip(qvec, emb)) if emb else 999
             scored.append(
-                {"id": row["id"], "docId": doc_id, "text": row["text"], "score": float(dist)}
+                {"id": row["id"], "docId": doc_id, "text": row["text"], "score": float(dist), "embedding":batch.receipt(),"_owner":row.get('user_id'),"contentHash":row.get('content_hash')}
             )
     scored.sort(key=lambda x: x["score"])
-    return scored[:limit]
+    return [{key:value for key,value in hit.items() if key!='_owner'} for hit in admitted(scored,owner_id)[:limit]]

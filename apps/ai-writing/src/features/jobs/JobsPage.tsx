@@ -10,8 +10,12 @@ import {
   toast,
 } from "@xiezuomanju/ui";
 import { RefreshCcw, X } from "lucide-react";
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import { api } from "../../api/client";
+import { reindexSummary } from "./kbReindex";
+import { KbReindexSources } from "./KbReindexSources";
+import {RevalidationButton} from '../runs/RevalidationButton';
+import {RunTraceTimeline} from '../runs/RunTraceTimeline';
 
 const JOB_STATUS: Record<string, { label: string; tone: "idle" | "running" | "ok" | "warn" | "fail" }> = {
   queued: { label: "排队中", tone: "idle" },
@@ -75,6 +79,7 @@ export function JobsPage() {
 export function JobsHistory() {
   const qc = useQueryClient();
   const [tab, setTab] = useState("jobs");
+  const [expandedJob,setExpandedJob]=useState<string|null>(null);
   const { data: jobs = [], isLoading } = useQuery({
     queryKey: ["jobs"],
     queryFn: () => api.listJobs(),
@@ -145,7 +150,7 @@ export function JobsHistory() {
                 {jobs.map((j) => {
                   const st = JOB_STATUS[j.status] ?? { label: j.status, tone: "idle" as const };
                   return (
-                    <tr key={j.id}>
+                    <Fragment key={j.id}><tr data-job-id={j.id}>
                       <td title={j.type}>
                         {jobTypeLabel(j.type)}
                       </td>
@@ -157,15 +162,18 @@ export function JobsHistory() {
                       </td>
                       <td className="faint">{j.attempts}/{j.maxAttempts}</td>
                       <td className="muted" style={{ maxWidth: 240, overflow: "hidden", textOverflow: "ellipsis" }}>
-                        {j.error ?? "—"}
+                        {j.type === "kb.reindex_all" && reindexSummary(j.resultRef) ? <div>{reindexSummary(j.resultRef)}</div> : null}
+                        <span title={j.error ?? undefined}>{j.error ?? "—"}</span>
                       </td>
                       <td className="faint">{new Date(j.createdAt).toLocaleString("zh-CN")}</td>
                       <td>
                         <div className="row" style={{ gap: 6 }}>
-                          {j.status === "failed" || j.status === "dead" ? (
+                          {j.type === 'kb.reindex_all' ? <Button size="sm" aria-expanded={expandedJob===j.id} onClick={()=>setExpandedJob(expandedJob===j.id?null:j.id)}>来源记录</Button> : null}
+                          {['agent.run','agent.batch'].includes(j.type) && j.resultRef?<><Button size="sm" aria-expanded={expandedJob===j.id} onClick={()=>setExpandedJob(expandedJob===j.id?null:j.id)}>执行详情</Button>{['succeeded','failed','dead','cancelled'].includes(j.status)?<RevalidationButton runId={j.resultRef}/>:null}</>:null}
+                          {j.status === "failed" || j.status === "dead" || (j.type === "kb.reindex_all" && j.status === "cancelled") ? (
                             <Button size="sm" onClick={() => retry.mutate(j.id)}>
                               <RefreshCcw size={13} />
-                              重试
+                              {j.type === "kb.reindex_all" && j.status === "cancelled" ? "继续重建" : "重试"}
                             </Button>
                           ) : null}
                           {j.status === "queued" || j.status === "running" ? (
@@ -177,6 +185,7 @@ export function JobsHistory() {
                         </div>
                       </td>
                     </tr>
+                    {expandedJob===j.id&&j.type==='kb.reindex_all'?<tr><td colSpan={7}><KbReindexSources jobId={j.id} status={j.status}/></td></tr>:expandedJob===j.id&&j.resultRef?<tr><td colSpan={7}><RunTraceTimeline runId={j.resultRef} jobId={j.id}/></td></tr>:null}</Fragment>
                   );
                 })}
               </tbody>

@@ -1,3 +1,4 @@
+import { BackupManager } from '../backups/BackupManager';
 import { DirectoryMountsPanel } from "./DirectoryMountsPanel";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ProviderConfig } from "@xiezuomanju/domain";
@@ -8,6 +9,8 @@ import { api } from "../../api/client";
 import { formatCnNumber } from "../../lib/format";
 import { FEATURE_TOGGLES } from "../studio/featureToggles";
 import { LocalContentManager } from "./LocalContentManager";
+import { ReadinessDiagnostics } from "./ReadinessDiagnostics";
+import { ApprovalPolicyPanel } from "./ApprovalPolicyPanel";
 
 const ROUTES = [
   { id: "creative", label: "创意生成", desc: "核心梗 / 大纲 / 人设" },
@@ -339,6 +342,8 @@ export function SettingsPage() {
         description="设置笔名、界面偏好、AI 服务和使用规则。看不懂的选项可以点旁边的问号。"
       />
 
+      <BackupManager />
+      <ReadinessDiagnostics />
       <LocalContentManager />
       <DirectoryMountsPanel />
 
@@ -416,6 +421,7 @@ export function SettingsPage() {
         </Panel>
       </div>
 
+      <ApprovalPolicyPanel />
       <Panel
         title={
           <span>

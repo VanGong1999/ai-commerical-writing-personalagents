@@ -9,3 +9,9 @@ test('factual context and recovery events retain inspectable payloads with reada
  assert.equal(entryTitle(entries[1]),'恢复执行');
  assert.match(entryResultText(entries[1]),/复用/);
 });
+
+test('budget handoff is visible as an incomplete stage checkpoint',()=>{
+ const [entry]=pairSteps([{id:'budget',seq:1,actor:'agent:writer',kind:'budget_handoff',payload:{complete:false,message:'已保存阶段交接；最终交付状态以验收回执为准。',artifacts:[],coverage:{uncovered:'unknown',sources:[]}},createdAt:''}]);
+ assert.equal(entryTitle(entry),'预算阶段交接');
+ assert.match(entryResultText(entry),/最终交付状态/);
+});

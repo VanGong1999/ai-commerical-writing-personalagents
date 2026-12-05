@@ -81,3 +81,38 @@ test("a delayed save advances the remounted editor's next edit and save", () => 
     assert.deepEqual(mounted,{text:"edit after return",version:2});
   } finally { unsubscribe(); }
 });
+
+import { readSynopsisDraft, writeSynopsisDraft } from '../src/features/studio/manuscriptAccess.ts';
+test('synopsis draft keeps its original server baseline across refresh and reload', () => {
+  const rows=new Map();
+  const store={getItem:key=>rows.get(key)??null,setItem:(key,value)=>rows.set(key,value),removeItem:key=>rows.delete(key)};
+  writeSynopsisDraft(store,'p',{text:'author A draft',baseLogline:'server one'});
+  assert.deepEqual(readSynopsisDraft(store,'p','server two'),{text:'author A draft',baseLogline:'server one'});
+  assert.deepEqual(readSynopsisDraft(store,'another','new project'),{text:'new project',baseLogline:'new project'});
+});
+
+import { createTabDraftStorage } from '../src/features/studio/manuscriptAccess.ts';
+test('two tabs retain independent drafts on reload and delayed save removes only its branch', () => {
+  const memory = () => {
+    const entries=new Map();
+    return {getItem:key=>entries.get(key)??null,setItem:(key,value)=>entries.set(key,value),removeItem:key=>entries.delete(key)};
+  };
+  const disk=memory(), sessionA=memory(), sessionB=memory();
+  const tabA=createTabDraftStorage(disk,sessionA,'a');
+  const tabB=createTabDraftStorage(disk,sessionB,'b');
+  tabA.setItem('draft','author A');
+  tabB.setItem('draft','author B');
+  assert.equal(createTabDraftStorage(disk,sessionA,'a-reload').getItem('draft'),'author A');
+  assert.equal(createTabDraftStorage(disk,sessionB,'b-reload').getItem('draft'),'author B');
+  tabA.removeItem('draft');
+  assert.equal(tabB.getItem('draft'),'author B');
+  assert.equal(createTabDraftStorage(disk,sessionA,'a-again').getItem('draft'),null);
+});
+
+import { isSynopsisConflict } from '../src/features/studio/manuscriptAccess.ts';
+test('synopsis conflict recognizes API details even when Error.message omits HTTP status', () => {
+  assert.equal(isSynopsisConflict(new Error('{"detail":"synopsis_version_conflict"}')),true);
+  assert.equal(isSynopsisConflict(new Error('{"detail":"project_version_conflict"}')),true);
+  assert.equal(isSynopsisConflict(Object.assign(new Error('conflict'),{status:409})),true);
+  assert.equal(isSynopsisConflict(new Error('network unavailable')),false);
+});

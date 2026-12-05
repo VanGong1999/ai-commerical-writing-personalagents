@@ -1,3 +1,6 @@
+import {beforeEach as beforeApiAcceptance} from 'node:test';
+import {apiProof,installApiAcceptance} from './helpers/apiAcceptance.mjs';
+beforeApiAcceptance(t=>installApiAcceptance(t));
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -15,7 +18,7 @@ const input = { format: 'manju', episodeNo: 2, taskGroupId: 'group', batchBodySl
 
 function fixture(t) {
   for (const [name, method] of Object.entries(api)) {
-    if (typeof method === 'function') t.mock.method(api, name, async () => []);
+    if (name!=='getAcceptanceEnvironment' && typeof method === 'function') t.mock.method(api, name, async () => []);
   }
   const manuscripts = slots.map(({ episodeNo, runId }) => ({
     id: 'decay-ep-' + episodeNo, projectId, type: 'manuscript', createdByRunId: runId,
@@ -25,6 +28,7 @@ function fixture(t) {
   api.listArtifacts.mock.mockImplementation(async (_project, type) =>
     !type || type === 'manuscript' ? manuscripts : []);
   api.getProject.mock.mockImplementation(async () => ({ id: projectId, format: 'manju', progress: {} }));
+  api.getRunReplay.mock.mockImplementation(async () => ({ steps: [] }));
   api.getMemoryFile.mock.mockImplementation(async () => ({ content: '人物手记' }));
   api.getAppSettings.mock.mockImplementation(async () => ({
     featureToggles: { storyGraphAutoUpdate: false, foreshadowAutoUpdate: false },
@@ -125,9 +129,9 @@ test('non-batch lifecycle selects the owned current body before measuring empty 
   assert.equal((await run({ wordTarget: { min: 900 } })).decay.result, 'fail');
   rows.splice(0, rows.length, { ...body, createdByRunId: 'foreign' });
   assert.equal((await run()).decay.result, 'inconclusive');
-  assert.equal((await run({reuseArtifactIds: [body.id]})).decay.result, 'pass');
+  assert.equal((await run({reuseArtifactIds: [body.id],reuseArtifactVersions:{[body.id]:1}})).decay.result, 'pass');
   rows[0].status = 'archived';
-  assert.equal((await run({reuseArtifactIds: [body.id]})).decay.result, 'inconclusive');
+  assert.equal((await run({reuseArtifactIds: [body.id],reuseArtifactVersions:{[body.id]:1}})).decay.result, 'inconclusive');
   assert.equal(api.listJobs.mock.callCount(), 0);
   assert.equal(api.cancelJob.mock.callCount(), 0);
 });

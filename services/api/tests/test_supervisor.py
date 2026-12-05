@@ -36,7 +36,7 @@ def test_requires_confirm():
     assert _requires_confirm("adopt_artifact", {}) is not None
     assert _requires_confirm("create_fleet", {}) is not None
     assert _requires_confirm("run_agent", {"instruction": "写正文"}) is not None
-    assert _requires_confirm("run_agent", {"instruction": "生成核心梗"}) is None
+    assert _requires_confirm("run_agent", {"instruction": "生成核心梗"}) is not None
     assert _requires_confirm("search_knowledge", {}) is None
 
 
@@ -196,7 +196,9 @@ def test_execute_create_project_and_write_memory():
 
 def test_write_memory_requires_hash_to_overwrite_existing():
     with Session(engine) as session:
-        conv = Conversation(user_id=DEMO_USER, source="assistant", title="t2")
+        project=Project(id='pg1',user_id=DEMO_USER,title='记忆CAS作品',format='manju',stage='S0_SETUP')
+        session.add(project)
+        conv = Conversation(user_id=DEMO_USER, project_id=project.id, source="assistant", title="t2")
         session.add(conv)
         session.commit()
         session.refresh(conv)

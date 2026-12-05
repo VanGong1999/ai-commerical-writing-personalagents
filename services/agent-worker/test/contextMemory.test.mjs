@@ -78,8 +78,11 @@ test("maybeCompact：LLM 失败降级；达到阈值后 handoff 保留 system �
   assert.equal(r2.event.kind, "handoff");
   assert.ok(r2.messages.some(m => m.role === "user" && m.content === "continue"));
   assert.equal(r2.messages[0].role, "system");
-  assert.match(r2.messages[1].content, /Handoff/);
-  assert.match(r2.messages[1].content, /art1/);
+  assert.equal(r2.messages[1].content, "写第 5 集", "原始任务保持独立、完整的用户消息");
+  const handoff = r2.messages.find(m => m.role === "user" && m.content?.startsWith("## Handoff"));
+  assert.ok(handoff, "接力包与权威用户指令分别保留");
+  assert.match(handoff.content, /art1/);
+  assert.equal(r2.messages.filter(m => m.content === "写第 5 集").length, 1);
   assert.equal(state.compactions, 0);
   assert.equal(state.handoffs, 1);
 });

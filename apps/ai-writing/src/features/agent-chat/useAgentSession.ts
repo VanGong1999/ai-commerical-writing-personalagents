@@ -1,5 +1,9 @@
+import { appendJobText, isJobReplayReset } from "../../api/jobText";
 import { mergeSteps, watchConversation } from "./conversationStream";
+import {planFromSteps,parsePlan} from "./planState";
+export type {PlanStep} from "./planState";
 import { acknowledgedClientIds, reconcileMessage } from "./messageReconciliation";
+import { approvalRequest,markApprovalPendingRead } from "./approvalState";
 import type { ContextRef } from "../references/selection";
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
@@ -16,6 +20,7 @@ import { streamConversationChat, subscribeJobEvents, type JobEvent } from "../..
 export type UiMsg = ConversationMessage & {
   pending?: boolean;
   confirm?: boolean;
+  approvalNeedsRead?: boolean;
   inboxEvent?: boolean;
   optimisticClientMessageId?: string;
 };
@@ -49,13 +54,6 @@ function localMessages(messages: UiMsg[], sends: Set<ActiveSend>, scope: Convers
   });
 }
 
-export type PlanStep = {
-  stage?: string;
-  name?: string;
-  agents?: string[];
-  requiresAck?: boolean;
-};
-
 export type RunningJob = {
   jobId: string;
   runId?: string;
@@ -72,9 +70,12 @@ const base = (import.meta.env.VITE_API_BASE as string) || "";
 export function useAgentSession(conversationId: string | null | undefined) {
   const [messages, setMessages] = useState<UiMsg[]>([]);
   const [steps, setSteps] = useState<RunStepItem[]>([]);
-  const [plan, setPlan] = useState<{ goal?: string; steps: PlanStep[] } | null>(null);
+  const plan = useMemo(() => planFromSteps(steps), [steps]);
   const [runningJobs, setRunningJobs] = useState<RunningJob[]>([]);
   const [busy, setBusy] = useState(false);
+  const [approvalBusy, setApprovalBusy] = useState(false);
+  const approvalReads=useRef(new Set<string>());
+  const approvalInFlight=useRef(new Set<string>());
   const [runtime, setRuntime] = useState<ConversationRuntime | null>(null);
   const [inbox, setInbox] = useState<InboxEventItem[]>([]);
   const [subscriptions, setSubscriptions] = useState<ThreadSubItem[]>([]);
@@ -123,6 +124,7 @@ export function useAgentSession(conversationId: string | null | undefined) {
     if (active.current !== scope) return;
     if (!conversationId) return;
     const version = ++refreshVersion.current;
+    const eligibleReads=[...approvalReads.current].filter(id=>!approvalInFlight.current.has(id));
     try {
       const [msgs, stepRes, rt, inboxRes] = await Promise.all([
         api.listMessages(conversationId),
@@ -131,7 +133,9 @@ export function useAgentSession(conversationId: string | null | undefined) {
         api.getConversationInbox(conversationId, { limit: 40 }).catch(() => ({ events: [] })),
       ]);
       if (active.current !== scope || refreshVersion.current !== version) return;
+      for (const id of eligibleReads) approvalReads.current.delete(id);
       const mapped = msgs.map((m) => ({
+        approvalNeedsRead:approvalReads.current.has(m.id),
         ...m,
         confirm:
           Boolean((m as { confirm?: boolean }).confirm) ||
@@ -164,6 +168,7 @@ export function useAgentSession(conversationId: string | null | undefined) {
 
   // 会话级 SSE stream：续传 steps / runtime
   useLayoutEffect(() => {
+    setApprovalBusy(false);
     active.current = scope;
     selectedRefresh.current = refresh;
     for (const send of sends.current) {
@@ -175,7 +180,6 @@ export function useAgentSession(conversationId: string | null | undefined) {
     }
     setMessages((prev) => localMessages(prev, sends.current, scope));
     setSteps([]);
-    setPlan(null);
     setRunningJobs([]);
     setPendingConfirm(null);
     setRuntime(null);
@@ -271,12 +275,11 @@ export function useAgentSession(conversationId: string | null | undefined) {
         setRunningJobs((prev) =>
           prev.map((j) => {
             if (j.jobId !== jobId) return j;
-            const status = evt.status ?? j.status;
-            const text = evt.text ?? evt.message ?? j.text;
+            const status = isJobReplayReset(evt) ? "running" : evt.status ?? j.status;
             return {
               ...j,
               status,
-              text: text ? `${j.text}\n${text}`.slice(-2000) : j.text,
+              text: appendJobText(j.text, evt, {separator:"\n", maxChars:2000, includeMessage:true}),
             };
           }),
         );
@@ -295,8 +298,9 @@ export function useAgentSession(conversationId: string | null | undefined) {
     (ev: ConversationEvent, pendingId: string) => {
       const event = ev.event;
       if (event === "plan") {
-        const stepsArr = Array.isArray(ev.steps) ? (ev.steps as PlanStep[]) : [];
-        setPlan({ goal: String(ev.goal ?? ""), steps: stepsArr });
+        const accepted = parsePlan(ev);
+        if (!accepted) return;
+        const stepsArr = accepted.steps;
         const stepText = stepsArr.map((s) => `• ${String(s.stage ?? s.name ?? "")}`).join("\n");
         setMessages((prev) =>
           prev.map((m) =>
@@ -331,7 +335,7 @@ export function useAgentSession(conversationId: string | null | undefined) {
         setMessages((prev) =>
           prev.map((m) =>
             m.id === pendingId
-              ? { ...m, content: String(ev.message ?? "需要确认"), contextRefs:Array.isArray(ev.contextRefs)?ev.contextRefs as ContextRef[]:[], confirm: true, pending: false }
+              ? { ...m, id: typeof ev.messageId === "string" ? ev.messageId : m.id, actions:Array.isArray(ev.actions) ? ev.actions as Record<string,unknown>[] : m.actions, content: String(ev.message ?? "需要确认"), contextRefs:Array.isArray(ev.contextRefs)?ev.contextRefs as ContextRef[]:[], confirm: true, pending: false }
               : m,
           ),
         );
@@ -390,7 +394,6 @@ export function useAgentSession(conversationId: string | null | undefined) {
         if (!isCurrentSend()) return;
         setBusy(true);
         setPendingConfirm(null);
-        setPlan(null);
         const userMsg: UiMsg = {
           id: clientMessageId,
           optimisticClientMessageId: clientMessageId,
@@ -454,17 +457,24 @@ export function useAgentSession(conversationId: string | null | undefined) {
   );
 
   const respond = useCallback(
-    async (approve: boolean, editedArgs?: Record<string, unknown>) => {
+    async (approve: boolean, editedArgs?: Record<string, unknown>, messageId?: string) => {
       if (!conversationId) return;
-      const res = await api.respondConversation(conversationId, {
-        approve,
-        messageId: pendingConfirm?.messageId,
-        editedArgs,
-      });
-      if (active.current !== scope) return res;
-      setPendingConfirm(null);
-      await refresh();
-      return res;
+      const request = approvalRequest(approve, editedArgs, messageId ?? pendingConfirm?.messageId);
+      approvalReads.current.add(request.messageId);
+      approvalInFlight.current.add(request.messageId);
+      setMessages(prev=>markApprovalPendingRead(prev,request.messageId));
+      setApprovalBusy(true);
+      try {
+        const res = await api.respondConversation(conversationId, request);
+        if (active.current !== scope) return res;
+        return res;
+      } finally {
+        approvalInFlight.current.delete(request.messageId);
+        if (active.current === scope) {
+          setApprovalBusy(false);
+          await refresh();
+        }
+      }
     },
     [conversationId, pendingConfirm?.messageId, refresh, scope],
   );
@@ -504,7 +514,7 @@ export function useAgentSession(conversationId: string | null | undefined) {
     steps,
     plan,
     runningJobs,
-    busy,
+    busy: busy || approvalBusy,
     pendingConfirm,
     runtime,
     inbox,

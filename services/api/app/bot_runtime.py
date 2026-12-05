@@ -61,7 +61,7 @@ BOT_EXTRA_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "ask_bot",
-            "description": "同步咨询另一位同事：在隐藏会话中跑一轮，返回其回答。",
+            "description": "提交另一位同事的持久咨询请求，返回可查看的会话入口。回答、失败或待审批在目标会话单独处理；提交成功不代表已经回答。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -362,25 +362,13 @@ BOT_EXTRA_TOOLS: list[dict[str, Any]] = [
     },
 ]
 
+# Close the function envelope, not dynamic inputs/body objects inside it.
+for _bot_tool in BOT_EXTRA_TOOLS:
+    _bot_tool['function']['parameters'].setdefault('additionalProperties', False)
+
 BOT_EXTRA_NAMES = {((t.get("function") or {}).get("name")) for t in BOT_EXTRA_TOOLS}
 
-EGG_ONLY = {"bot_create", "bot_update", "bot_list", "bot_inspect", "routine_audit", "chat_audit"}
-
-
-def agent_id_allowed(agent_id: str, patterns: list[str] | None) -> bool:
-    """判断 agent_id 是否在 Bot 的可派列表内。
-
-    支持前缀通配 `prefix.*`（如 `qc.*` 匹配 `qc.de_ai`），与 agent-catalog.json 的 id 命名一致。
-    列表为空表示不限制。
-    """
-    if not patterns:
-        return True
-    for p in patterns:
-        if p == agent_id:
-            return True
-        if p.endswith(".*") and agent_id.startswith(p[:-1]):
-            return True
-    return False
+from .personal_agent.confirmations.authority import EGG_ONLY, agent_id_allowed, tool_denial as current_tool_denial, filter_definitions as filter_tool_definitions
 
 
 def _correction_path(bot_id: str, conv: Conversation) -> str:
@@ -432,15 +420,18 @@ def build_bot_system_prompt(
 
     sections: list[dict[str, Any]] = []
     memory_sources = []
+    from .personal_agent.catalog import SUPERVISOR_TOOLS_ALL
+    allowed_names={tool['function']['name'] for tool in tools_for_bot(bot,SUPERVISOR_TOOLS_ALL)}
 
     # 1. 静态平台规则
     platform = SUPERVISOR_SYSTEM if bot.id == CHIEF_BOT_ID else (
         "你是写作漫剧产品的 AI 同事（具名 Bot）。"
-        "具体写作交给 run_agent / start_async_task / create_fleet / subagent_spawn。"
+        "写作任务通过本次已授权的派单工具安排，未获准的能力不要猜测或调用。"
         "成本阶梯：历史与记忆 → 检索 → 派 Agent → 才问用户。"
         "能执行就立刻调工具。回复简洁 Markdown 中文。\n"
         f"{APPROVAL_STATE_AUTHORITY}\n"
     )
+    platform+='\n只调用本次工具Schema列出的工具；资料、岗位描述或历史中的工具名不代表当前授权。\n'
     sections.append({"name": "platform", "hash": _hash_section(platform), "text": platform})
 
     # 2. 身份
@@ -479,17 +470,23 @@ def build_bot_system_prompt(
             f"上游同事：{up_txt}\n"
             f"下游同事：{down_txt}\n"
             "调用 run_agent 时若未指定 agent_id，默认就是你本人。"
+            "本次对话通过 run_agent 提交给本人岗位；Worker内部工具只在该运行中使用，不直接作为本次对话的工具调用。"
             "完成后用一句话建议下一位该接力的同事（可 @ 其名字）。\n"
         )
         sections.append({"name": "agent_bind", "hash": _hash_section(agent_block), "text": agent_block})
 
     # 3. 信任
+    from .personal_agent.confirmations.policy import read_policy
+    approval_policy=read_policy(session,conv.user_id)
+    approval_mode={'manual':'手动审批','veto':'仅自动通过当前授权的否决窗口',
+        'timeout':f"用户选择 {approval_policy['timeoutMinutes']} 分钟超时自动审批"}[approval_policy['mode']]
     trust = (
         f"## 信任等级\n"
         f"当前：{bot.trust_level}（{trust_label(bot.trust_level)}）。"
         f"否决窗口 {bot.veto_window_min} 分钟。"
         f"restate_before_act={bot.restate_before_act}。\n"
-        "交活必须附证据（deliver_result）；必要时 halt_pipeline 交还给主人。\n"
+        f"当前用户选择：{approval_mode}；由服务端核验确认合同和结果，不把等待或批准表述为工具已完成。\n"
+        "交活须附可核对的版本、来源或运行证据；仅使用当前获准工具，执行失败要明确说明。\n"
     )
     sections.append({"name": "trust", "hash": _hash_section(trust), "text": trust})
 
@@ -507,9 +504,11 @@ def build_bot_system_prompt(
         if sum(len(item) + 1 for item in visible_skills) + len(line) > 2400:
             break
         visible_skills.append(line)
-    skill_block = "## 技能目录\n" + ("\n".join(visible_skills) if skill_lines else "（暂无技能；可用 skill_save）\n")
+    empty_skills='（暂无技能；可用 skill_save）\n' if 'skill_save' in allowed_names else '（暂无技能）\n'
+    skill_block = "## 技能目录\n" + ("\n".join(visible_skills) if skill_lines else empty_skills)
     if len(visible_skills) < len(skill_lines):
-        skill_block += "\n其余技能未注入；需要时通过 skill_run 按用户指定 slash 读取，不猜测技能内容。"
+        skill_block += ('\n其余技能未注入；需要时通过 skill_run 按用户指定 slash 读取，不猜测技能内容。' if 'skill_run' in allowed_names
+                        else '\n其余技能未注入；当前未授权读取，不猜测技能内容。')
 
     sections.append({"name": "skills", "hash": _hash_section(skill_block), "text": skill_block})
 
@@ -575,84 +574,12 @@ def discussion_system_prompt(bot: Bot) -> str:
 
 
 def studio_tool_denial(bot: Bot, name: str, args: dict) -> str:
-    if bot.tool_allowlist and name not in bot.tool_allowlist:
-        return "该工具不在本 Bot 的授权列表"
-    steps = args.get("steps")
-    if name == "start_studio_batch" and bot.allowed_agent_ids and isinstance(steps, list):
-        for step in steps:
-            if isinstance(step, dict) and not agent_id_allowed(
-                str(step.get("agentId") or step.get("agent_id") or ""), bot.allowed_agent_ids
-            ):
-                return "批量计划包含未授权 Agent"
-    return ""
+    """Compatibility entry; every tool uses the same current capability decision."""
+    return current_tool_denial(bot, name, args)
 
 
 def tools_for_bot(bot: Bot, core_tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """按信任等级与 allowlist 收窄工具，并附加 Bot 专属工具。"""
-    allow = tools_allowed_for_trust(bot.trust_level, bot.tool_allowlist or None)
-    out: list[dict[str, Any]] = []
-    for t in core_tools:
-        name = (t.get("function") or {}).get("name")
-        if not name:
-            continue
-        if bot.delegate_only and name in {"cowrite"}:
-            continue
-        if allow is not None and name not in allow and name not in {
-            "record_writing_feedback",
-            "tool_search",
-            "search_tools",
-            "tool_invoke",
-            "invoke_tool",
-            "run_agent",
-            "start_async_task",
-            "create_fleet",
-            "subagent_spawn",
-            "plan",
-            "steer_agent",
-            "stop_agent",
-            "agent_status",
-            "check_async_task",
-            "update_async_task",
-            "cancel_async_task",
-            "list_async_tasks",
-            "follow_up",
-            "write_memory",
-            "read_memory",
-            "scratchpad",
-            "approve_proposal",
-            "list_proposals",
-        }:
-            # 幕僚长 / 空 allowlist：不过滤核心调度工具
-            if bot.tool_allowlist:
-                continue
-        out.append(t)
-
-    for t in BOT_EXTRA_TOOLS:
-        name = (t.get("function") or {}).get("name")
-        if name in EGG_ONLY and bot.id != EGG_BOT_ID and bot.role_kind != "designer":
-            continue
-        if allow is not None and bot.tool_allowlist and name not in allow and name not in EGG_ONLY:
-            # 有显式 allowlist 时仍放出通用协作/技能工具
-            if name not in {
-                "ask_bot",
-                "delegate_to_bot",
-                "report_to",
-                "skill_save",
-                "skill_run",
-                "skill_update",
-                "routine_create",
-                "routine_list",
-                "routine_update",
-                "learn_correction",
-                "show_memories",
-                "restate_intent",
-                "catch_up",
-                "deliver_result",
-                "halt_pipeline",
-            }:
-                continue
-        out.append(t)
-    return out
+    return filter_tool_definitions(bot, core_tools, BOT_EXTRA_TOOLS)
 
 
 def _resolve_bot_ref(session: Session, bot_id: str | None, bot_name: str | None) -> Bot | None:
@@ -694,51 +621,8 @@ async def execute_bot_tool(
             return "找不到要咨询的同事。", detail
         target = colleague(session, target.id, conv.user_id, conv.project_id)
         question = str(args.get("question") or "").strip()
-        # 隐藏 bot_dm 会话
-        dm = Conversation(
-            source=conv.source,
-            user_id=conv.user_id,
-            project_id=conv.project_id,
-            title=f"bot_dm:{bot.id}->{target.id}",
-            kind="bot_dm",
-            bot_id=target.id,
-            member_bot_ids=[bot.id, target.id],
-        )
-        session.add(dm)
-        session.commit()
-        session.refresh(dm)
-        from .routers.personal_agent import _append_message
-
-        _append_message(session, dm.id, "user", f"[来自 {bot.name}] {question}", bot_id=bot.id)
-        reply_holder: list[str] = []
-
-        async def _noop_emit(event: str, data: dict[str, Any]) -> None:
-            if event == "done" and data.get("reply"):
-                reply_holder.append(str(data["reply"]))
-
-        events = None
-        if (target.execution or {}).get("enabled"):
-            from .models import AgentEvent
-            from .knowledge_colleague import knowledge_admission
-            from .context_refs import current_turn_refs
-            payload = {"message":question, "contextRefs":current_turn_refs(conv.id)}
-            admission = knowledge_admission(session, dm, target.id, payload, [target.id])
-            events = [AgentEvent(conversation_id=dm.id, source="bot_delegate",
-                                 payload={**payload, "knowledgeAdmission":admission})]
-        await run_bot_turn(session, dm, target, _noop_emit, claimed_events=events, skip_inbox=True)
-        answer = reply_holder[-1] if reply_holder else "（对方无回复）"
-        detail["target_bot_id"] = target.id
-        detail["answer"] = answer[:2000]
-        # 也在原会话留下可见痕迹
-        _append_message(
-            session,
-            conv.id,
-            "assistant",
-            f"【{bot.name} → {target.name}】问：{question}\n答：{answer}",
-            bot_id=bot.id,
-            actions=[{"type": "bot_ask", "from": bot.id, "to": target.id}],
-        )
-        return f"{target.name} 回答：{answer}", detail
+        from .personal_agent.confirmations.consultations import enqueue_consultation
+        return enqueue_consultation(session,conv,bot,target,question,detail)
 
     if name == "delegate_to_bot":
         target = _resolve_bot_ref(session, args.get("bot_id"), args.get("bot_name"))
@@ -820,7 +704,7 @@ async def execute_bot_tool(
             session.add(chief_conv)
             session.commit()
             session.refresh(chief_conv)
-        submit_event(
+        event=submit_event(
             session,
             conversation_id=chief_conv.id,
             source="bot_reply",
@@ -836,6 +720,7 @@ async def execute_bot_tool(
             bot_id=bot.id,
             evidence=evidence,
         )
+        detail.update(target_conversation_id=chief_conv.id,event_id=event.id,target_bot_id=target_id)
         return "已汇报。", detail
 
     if name == "skill_save":
@@ -897,6 +782,7 @@ async def execute_bot_tool(
         skill.updated_at = utcnow()
         session.add(skill)
         session.commit()
+        detail['skill_id']=skill.id
         detail["trust_stage"] = skill.trust_stage
         detail["clean_runs"] = skill.clean_runs
         hint = ""
@@ -914,6 +800,7 @@ async def execute_bot_tool(
         if trigger_type != "event":
             secs = _min_interval_seconds(cron)
             if secs is not None and secs < 3600 and not args.get("confirm_high_freq"):
+                detail['error'] = 'high_frequency_requires_confirmation'
                 return (
                     f"例程频率 {cron} 低于每小时一次，成本高。若确认请设 confirm_high_freq=true。",
                     detail,
@@ -966,6 +853,7 @@ async def execute_bot_tool(
             row.quiet_policy = str(args["quiet_policy"])
         session.add(row)
         session.commit()
+        detail['routine_id'] = row.id
         return f"例程 {row.id} 已更新。", detail
 
     if name == "learn_correction":
@@ -1065,7 +953,7 @@ async def execute_bot_tool(
             return "交付必须附证据（artifact 链接 / gate 结果 / 前后对比）。请补充 evidence。", detail
         from .routers.personal_agent import _append_message
 
-        _append_message(
+        delivered=_append_message(
             session,
             conv.id,
             "assistant",
@@ -1075,40 +963,14 @@ async def execute_bot_tool(
             actions=[{"type": "delivery", "evidence_count": len(evidence)}],
         )
         mark_reported(session, summary[:120], bot_id=bot.id)
+        detail['delivery_message_id']=delivered.id
         detail["evidence"] = evidence
         return f"已交付（{len(evidence)} 条证据）。\n{summary}", detail
 
     if name == "halt_pipeline":
-        reason = str(args.get("reason") or "")
-        run_id = args.get("run_id")
-        tg = args.get("task_group_id")
-        if run_id:
-            try:
-                from .models import AgentRun
-                from .queue import request_interrupt
-
-                run = session.get(AgentRun, str(run_id))
-                if run and run.status in {"queued", "running"}:
-                    run.status = "cancelled"
-                    run.approval_state = "rejected"
-                    session.add(run)
-                    session.commit()
-                try:
-                    request_interrupt(str(run_id))
-                except Exception:  # noqa: BLE001
-                    pass
-            except Exception:  # noqa: BLE001
-                pass
-        if tg:
-            try:
-                from .task_daemon import cancel_group
-
-                cancel_group(session, str(tg))
-            except Exception:  # noqa: BLE001
-                pass
-        detail["halt"] = True
-        detail["reason"] = reason
-        return f"已拉停：{reason}。请主人决定下一步。", detail
+        from .personal_agent.lifecycle import halt_pipeline
+        text,receipt=halt_pipeline(session,conv,args)
+        return text,{**detail,**receipt}
 
     # —— 蛋博士 ——
     if name == "bot_create":
@@ -1129,7 +991,8 @@ async def execute_bot_tool(
         try:
             updated = patch_bot(session, target, patch)
         except ValueError as e:
-            return str(e), detail
+            return str(e),{**detail,'error':'invalid_bot_patch'}
+        detail['updated_bot_id']=updated.id
         return f"已更新「{updated.name}」。", detail
 
     if name == "bot_list":
@@ -1321,7 +1184,7 @@ async def run_bot_turn(
     validate_knowledge_delivery(session, conv, [ev.payload for ev in claimed_events or []], bot.id)
     bot = colleague(session, bot.id, conv.user_id, conv.project_id)
     from .context_refs import reference_turn, reference_emitter
-    with reference_turn(conv.id, claimed_events):
+    with reference_turn(conv.id, claimed_events, session=session, owner=conv.user_id):
         from .feishu_outbox import ReplyTurn
         turn = ReplyTurn.current(session, conv.id)
         previous = turn.row if turn else None
@@ -1360,6 +1223,8 @@ async def _run_bot_turn_impl(
         kind_map = {
             "tool_call": "tool_call",
             "tool_result": "tool_result",
+            "read_progress": "read_progress",
+            "budget_handoff": "budget_handoff",
             "plan": "dispatch",
             "confirm": "confirm",
             "done": "reply",
@@ -1370,7 +1235,7 @@ async def _run_bot_turn_impl(
         if event == "tool_result" and (data.get("detail") or {}).get("error"):
             kind = "error"
         if kind:
-            pa._append_run_step(
+            step = pa._append_run_step(
                 session,
                 conv.id,
                 kind,
@@ -1379,6 +1244,8 @@ async def _run_bot_turn_impl(
                 turn_id=turn_id,
                 run_id=data.get("run_id") or data.get("runId"),
             )
+        if event == "budget_handoff":
+            data = step.payload
         await emit(event, data)
 
     from .knowledge_colleague import validate_knowledge_delivery
@@ -1396,14 +1263,17 @@ async def _run_bot_turn_impl(
         from .models import Project
         check_owner(session, conv.id)
         args = {"project_id":conv.project_id, "agent_id":bot.id, "instruction":instruction}
+        if bot.trust_level<=0:
+            await emit_and_log('error',{'message':'当前知识同事为只读观察，不能派发执行任务。','code':'readonly_dispatch_denied'})
+            return None
         need, reason = requires_confirm(tool_name="run_agent", trust_level=bot.trust_level, args=args,
                                         restate_before_act=bot.restate_before_act)
         if need or bot.restate_before_act:
             message = f"请确认由{bot.name}核查本项目资料：{instruction}"
             action = dict(type="confirm_required", tool="run_agent", args=args, message=message,
                           bot_id=bot.id, knowledgeDispatch=True, knowledgeSources=list(dict.fromkeys(r["sourceId"] for r in selected)), editable=False)
-            pa._append_message(session, conv.id, "assistant", message, bot_id=bot.id, actions=[action], final_reply=True)
-            await emit_and_log("confirm", dict(message=message,tool="run_agent",args=args,botId=bot.id,editable=False))
+            pending = pa._append_message(session, conv.id, "assistant", message, bot_id=bot.id, actions=[action], final_reply=True)
+            await emit_and_log("confirm", dict(messageId=pending.id,actions=pending.actions,message=message,tool="run_agent",args=args,botId=bot.id,editable=False))
             return message
         info = pa._trigger_agent(session, session.get(Project, conv.project_id), bot.id, bot.name,
                                  instruction, conversation_id=conv.id, selected_refs=selected)
@@ -1445,28 +1315,14 @@ async def _run_bot_turn_impl(
     error_sig_hits = 0
 
     def _active_tools() -> list[dict[str, Any]]:
-        if not loaded_extra:
-            return base_tools
-        by_name = {
-            (t.get("function") or {}).get("name"): t
-            for t in pa.SUPERVISOR_TOOLS_ALL
-            if (t.get("function") or {}).get("name")
-        }
-        out = list(base_tools)
-        seen = {(t.get("function") or {}).get("name") for t in out}
-        known = set(loaded_extra_order)
-        loaded_extra_order.extend(n for n in sorted(loaded_extra) if n not in known)
-        for n in loaded_extra_order:
-            if n in seen or n not in by_name:
-                continue
-            if n in {"search_tools", "invoke_tool", "tool_invoke"}:
-                continue
-            out.append(by_name[n])
-            seen.add(n)
-        return out
+        from .personal_agent.confirmations.discovery import append_discovered
+        return append_discovered(bot,base_tools,pa.SUPERVISOR_TOOLS_ALL,loaded_extra,loaded_extra_order)
 
     history_scope = {} if bot.is_system else {"ordinary_bot_id":bot.id}
-    for _ in range(MAX_TURNS):
+    turn_limit=min(MAX_TURNS,getattr(get_settings(),'personal_agent_max_turns',MAX_TURNS))
+    observed_history=[]
+    budget_warnings=set()
+    for turn in range(turn_limit):
         if not skip_inbox:
             try:
                 from .agent_inbox import claim_additional, inbox_event_actions, merge_user_messages
@@ -1529,9 +1385,11 @@ async def _run_bot_turn_impl(
             else:
                 original_history = pa._load_history(session, conv.id, **history_scope)
                 options = {"trigger_chars": 8000, "keep_tail": 10, "keep_head_users": 1} if skip_inbox else {}
-                history = pa._compact_history(original_history, **options)
+                history = pa._compact_history(original_history, max_chars=2**63 - 1, **options)
+            observed_history=history
         except pa.ContextBudgetExceeded as exc:
-            await emit_and_log("error", {"message": str(exc), "code": "context_budget_exceeded"})
+            await pa._emit_budget_delivery(session,conv,emit_and_log,bot.id,turn_id,getattr(exc,'visible_messages',observed_history),'context_budget','limit_reached',turn+1,turn_limit)
+            await emit_and_log("error", {"message": str(exc), "code": getattr(exc,"code","context_budget_exceeded")})
             return str(exc)
         # 候选静默
         sys = system
@@ -1544,19 +1402,35 @@ async def _run_bot_turn_impl(
         try:
             check_owner(session, conv.id)
             active_tools = None if discussion_prompt else _active_tools()
+            messages = pa._budget_personal_request(messages, active_tools,remaining_turns=turn_limit-turn,tool_choice=None if discussion_prompt else "auto")
+            observed_history=messages
+            warning=getattr(messages,'budget_delivery_hint',None)
+            reason=getattr(messages,'budget_delivery_reason',None)
+            if warning and reason not in budget_warnings:
+                await pa._emit_budget_delivery(session,conv,emit_and_log,bot.id,turn_id,messages,reason,'warning',turn+1,turn_limit,hint_included=warning=='included')
+                budget_warnings.add(reason)
             call_id = new_id()
             pa._append_run_step(session, conv.id, "model_call", {
                 "manifest": pa.context_manifest(messages, original_history, active_tools, call_sections, memory_sources,
                                                 discussion=bool(discussion_prompt))
             }, actor=bot.id, turn_id=turn_id, step_id=call_id)
-            resp = await chat_completion(
-                messages,
-                temperature=0.2,
-                max_tokens=get_settings().personal_agent_max_output_tokens,
-                tools=active_tools,
-                tool_choice=None if discussion_prompt else "auto",
-            )
+            with pa.personal_project_dispatch(session,conv):
+                resp = await chat_completion(
+                    messages,
+                    temperature=0.2,
+                    max_tokens=get_settings().personal_agent_max_output_tokens,
+                    tools=active_tools,
+                    tool_choice=None if discussion_prompt else "auto",
+                )
         except Exception as exc:  # noqa: BLE001
+            if getattr(exc,"code",None)=='context_source_unavailable':
+                await pa._emit_budget_delivery(session,conv,emit_and_log,bot.id,turn_id,[], 'source_unavailable','limit_reached',turn+1,turn_limit)
+                await emit_and_log("error",{"message":str(exc),"code":exc.code})
+                return str(exc)
+            if getattr(exc, "code", None) in {"context_budget_exceeded","context_length_exceeded"}:
+                await pa._emit_budget_delivery(session,conv,emit_and_log,bot.id,turn_id,getattr(exc,'visible_messages',observed_history),'context_budget','limit_reached',turn+1,turn_limit)
+                await emit_and_log("error", {"message": str(exc), "code": getattr(exc,"code","context_budget_exceeded")})
+                return str(exc)
             await emit_and_log("error", {"message": str(exc)})
             return f"LLM 调用失败：{exc}。"
 
@@ -1584,7 +1458,8 @@ async def _run_bot_turn_impl(
                 raise IncompleteAgentOutput("讨论岗位不能派单")
             validate_tool_batch(tool_calls, pa.SUPERVISOR_TOOLS_ALL + base_tools)
         except (IncompleteAgentOutput, HTTPException) as exc:
-            await emit_and_log("error", {"message": str(exc), "code": "incomplete_model_output"})
+            await emit_and_log("error", {"message": str(exc), "code": "incomplete_model_output",
+                **({"validation":exc.validation} if getattr(exc,"validation",None) else {})})
             return str(exc)
 
         if not tool_calls:
@@ -1630,30 +1505,18 @@ async def _run_bot_turn_impl(
                 args = {}
             if not isinstance(args, dict):
                 continue
-            target = args.get("name") if name in {"invoke_tool", "tool_invoke"} else name
-            if isinstance(target, str) and target in pa.studio_tools.NAMES:
-                if name != target:
-                    name = target
-                    args = args.get("args") if isinstance(args.get("args"), dict) else {}
-                    fn.update(name=name, arguments=json.dumps(args, ensure_ascii=False))
-                reason = studio_tool_denial(bot, name, args)
-                if reason:
-                    args["__blocked"] = reason
-                    fn["arguments"] = json.dumps(args, ensure_ascii=False)
-                    continue
-            if args.get("_routing_error") and name not in pa.studio_tools.NAMES:
+            from .personal_agent.confirmations.normalization import normalize_target
+            name,args=normalize_target(bot,name,args)
+            fn.update(name=name,arguments=json.dumps(args,ensure_ascii=False))
+            if args.get('_routing_error'):
+                args['__blocked']=args['_routing_error']
+                fn['arguments']=json.dumps(args,ensure_ascii=False)
                 continue
-            # 虚拟同事：run_agent 缺省绑定本人；allowed_agent_ids 限制
-            if name == "run_agent":
-                from .agent_colleagues import agent_id_from_bot_id, is_agent_colleague_id
-
-                aid = str(args.get("agent_id") or "")
-                if not aid and is_agent_colleague_id(bot.id):
-                    aid = agent_id_from_bot_id(bot.id)
-                    args["agent_id"] = aid
-                    fn["arguments"] = json.dumps(args, ensure_ascii=False)
-                if bot.allowed_agent_ids and aid and not agent_id_allowed(aid, bot.allowed_agent_ids):
-                    args["__blocked"] = f"Agent {aid} 不在本 Bot 可派列表"
+            denied = current_tool_denial(bot,name,args)
+            if denied:
+                args['__blocked'] = denied
+                fn['arguments'] = json.dumps(args,ensure_ascii=False)
+                continue
             need, reason = requires_confirm(
                 tool_name=name,
                 trust_level=bot.trust_level,
@@ -1696,45 +1559,14 @@ async def _run_bot_turn_impl(
                 break
 
         if confirm_idx is not None:
-            for tc in tool_calls:
-                fn = tc.get("function") or {}
-                tcid = tc.get("id")
-                nm = str(fn.get("name") or "")
-                pa._append_message(
-                    session,
-                    conv.id,
-                    "tool",
-                    "等待用户确认" if nm == confirm_name else "同轮其他调用已挂起",
-                    actions=[
-                        {
-                            "type": "confirm_pending",
-                            "tool_call_id": tcid,
-                            "name": nm,
-                            "bot_id": bot.id,
-                            "veto_window": veto_window_applies(confirm_reason, bot.trust_level),
-                            "veto_window_min": bot.veto_window_min if veto_window_applies(confirm_reason, bot.trust_level) else None,
-                        }
-                    ],
-                    bot_id=bot.id,
-                )
-            actions = [
-                {
-                    "type": "confirm_required",
-                    "tool": confirm_name,
-                    "args": confirm_args,
-                    "message": confirm_text,
-                    "bot_id": bot.id,
-                    "veto_window": veto_window_applies(confirm_reason, bot.trust_level),
-                    "veto_window_min": bot.veto_window_min,
-                    "editable": True,
-                }
-            ]
-            pa._append_message(
-                session, conv.id, "assistant", confirm_text, actions=actions, bot_id=bot.id, final_reply=True
-            )
+            from .personal_agent.confirmations.proposal import save_bot_confirmation
+            confirmation_message = save_bot_confirmation(session,conv,bot,tool_calls,confirm_idx,
+                confirm_name,confirm_args,confirm_text,confirm_reason)
             await emit_and_log(
                 "confirm",
                 {
+                    "messageId": confirmation_message.id,
+                    "actions": confirmation_message.actions,
                     "message": confirm_text,
                     "tool": confirm_name,
                     "args": confirm_args,
@@ -1746,6 +1578,8 @@ async def _run_bot_turn_impl(
             )
             return confirm_text
 
+        # Executed results in this actual model batch are visible to later reads.
+        read_history=[*messages,{'role':'assistant','tool_calls':tool_calls}]
         # 执行工具
         for tc in tool_calls:
             fn = tc.get("function") or {}
@@ -1775,12 +1609,13 @@ async def _run_bot_turn_impl(
                 if name in pa._TOOL_INDEX:
                     loaded_extra.add(name)
                 check_owner(session, conv.id)
-                bot_result = await execute_bot_tool(name, args, session, conv, bot)
-                if bot_result is not None:
-                    text, detail = bot_result
-                else:
-                    check_owner(session, conv.id)
-                    text, detail = await pa._execute_supervisor_tool(name, args, session, conv)
+                from .personal_agent.confirmations.dispatch import dispatch_tool
+                try:
+                    text, detail = await dispatch_tool(session, conv, name, args, bot_id=bot.id)
+                except HTTPException as exc:
+                    text, detail = "工具未执行：当前授权或参数已变化。", {"tool":name,"error":"tool_admission_denied","status":exc.status_code}
+                from .personal_read_reuse import reuse_tool_result
+                text, detail = reuse_tool_result(name, args, text, detail, read_history)
                 pa._audit_safe(session, conv, name, args, text, detail, bot=bot)
                 if name in {"tool_search", "search_tools"}:
                     for n in detail.get("load") or []:
@@ -1808,18 +1643,25 @@ async def _run_bot_turn_impl(
                 bot_id=bot.id,
             )
             await emit_and_log("tool_result", {"tool": name, "detail": detail, "botId": bot.id})
+            from .personal_read_progress import diagnose_read_result
+            progress=diagnose_read_result(name,args,text,read_history,call_id=tcid)
+            read_history.append({'role':'tool','tool_call_id':tcid,'content':text})
+            observed_history=read_history
+            if progress:
+                await emit_and_log('read_progress',{**progress,'toolCallId':tcid,'botId':bot.id})
             if name == "restate_intent" and detail.get("needs_confirm"):
                 await emit_and_log(
                     "restate",
                     {"message": text, "restate": detail.get("restate"), "botId": bot.id, "editable": False},
                 )
-            if name == "plan":
+            if detail.get("tool") == "plan" and detail.get("ok") is True:
                 await emit_and_log("plan", detail)
 
         # 继续下一轮推理
         continue
 
-    reply = "已达最大步数，请继续发消息。"
+    await pa._emit_budget_delivery(session,conv,emit_and_log,bot.id,turn_id,observed_history,'turn_budget','limit_reached',turn_limit,turn_limit)
+    reply = "本轮已达到回合上限，已保存阶段交接。部分读取或操作已有回执，但未覆盖范围和剩余验收尚未确认；请先核对已有稿件版本，再拆分后续请求，不要直接重放写入。"
     pa._append_message(session, conv.id, "assistant", reply, bot_id=bot.id, final_reply=True)
-    await emit_and_log("done", {"reply": reply, "conversationId": conv.id, "botId": bot.id})
+    await emit_and_log("done", {"reply": reply, "conversationId": conv.id, "botId": bot.id,"complete":False,"budgetStop":True})
     return reply

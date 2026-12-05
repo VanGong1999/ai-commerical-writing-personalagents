@@ -132,3 +132,25 @@ it("preserves uncertain mutation failures for the runtime inspection barrier", a
   const wrapped = withSecurityGate({ name: "artifact_create", execute: async () => { throw error; } }, defaultSecurityPolicy("yolo"));
   await assert.rejects(wrapped("call", {}), caught => caught === error);
 });
+
+it("preserves run-step persistence failures as fatal runtime errors", async () => {
+  const error = Object.assign(new Error("cannot persist"), { code: "RUN_STEP_PERSIST_FAILED" });
+  const wrapped = withSecurityGate({ name: "subagent_spawn", execute: async () => { throw error; } }, defaultSecurityPolicy("safe"));
+  await assert.rejects(wrapped("call", {}), caught => caught === error);
+});
+
+it('does not turn read cancellation into a retryable tool crash', async()=>{
+ const controller=new AbortController(),reason=Error('paused');
+ const wrapped=withSecurityGate({name:'memory_search',execute:async()=>{controller.abort(reason);throw Error('source failure');}},defaultSecurityPolicy('safe'),undefined,controller.signal);
+ await assert.rejects(wrapped('read',{}),error=>error===reason);
+});
+
+it('checks cancellation before invoking a gated tool and preserves abort errors',async()=>{
+ const controller=new AbortController(),reason=Error('cancelled');controller.abort(reason);
+ let calls=0;
+ const wrapped=withSecurityGate({name:'memory_search',execute:async()=>{calls++;return {content:[]};}},defaultSecurityPolicy('safe'),undefined,controller.signal);
+ await assert.rejects(wrapped('read',{}),error=>error===reason);assert.equal(calls,0);
+ const abort=new DOMException('aborted','AbortError');
+ const failing=withSecurityGate({name:'memory_search',execute:async()=>{throw abort;}},defaultSecurityPolicy('safe'));
+ await assert.rejects(failing('read',{}),error=>error===abort);
+});

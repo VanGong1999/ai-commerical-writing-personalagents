@@ -515,6 +515,8 @@ export const STEP_KIND_TITLES: Record<string, string> = {
   model_response:"模型返回",
   compaction:"整理历史上下文",
   handoff:"任务交接",
+  budget_handoff:"预算阶段交接",
+  read_progress:"读取诊断",
   done_check:"完成条件检查",
   repair:"修复问题",
   tool_clear:"调整工具上下文",

@@ -33,6 +33,7 @@ PROSE_AGENT_PREFIXES = ("prose.", "orch.batch", "qc.bible_guard")
 READONLY_TOOLS = frozenset(
     {
         "search_tools",
+        "tool_search",
         "search_agents",
         "search_knowledge",
         "list_projects",
@@ -58,9 +59,12 @@ READONLY_TOOLS = frozenset(
         "catch_up",
         "restate_intent",
         "skill_list",
+        "skill_run",
         "routine_list",
         "bot_list",
         "bot_inspect",
+        "routine_audit",
+        "chat_audit",
         "navigate",
         "plan",
     }
@@ -88,6 +92,11 @@ def tools_allowed_for_trust(level: int, allowlist: list[str] | None = None) -> s
     return base
 
 
+def is_readonly_call(name: str,args:dict | None=None) -> bool:
+    if name=='scratchpad':return str((args or {}).get('op')or'get').lower()=='get'
+    return name in READONLY_TOOLS
+
+
 def requires_confirm(
     *,
     tool_name: str,
@@ -101,11 +110,17 @@ def requires_confirm(
     信任 0/1：几乎所有写操作都需确认。
     """
     args = args or {}
-    if tool_name in ("restate_intent", "catch_up", "show_memories", "learn_correction"):
+    if tool_name in {'invoke_tool','tool_invoke'}:
+        target=args.get('name')
+        if not isinstance(target,str) or target in {'invoke_tool','tool_invoke'} or not isinstance(args.get('args',{}),dict):
+            return True,'工具包装无效，请修正目标'
+        return requires_confirm(tool_name=target,trust_level=trust_level,args=args.get('args',{}),restate_before_act=restate_before_act)
+    if tool_name=='record_writing_feedback':
+        # This route only persists a validated, explicit current author statement.
         return False, ""
 
     if trust_level <= TRUST_READONLY:
-        if tool_name not in READONLY_TOOLS:
+        if not is_readonly_call(tool_name,args):
             return True, f"信任等级 {trust_level}（只读）：{tool_name} 需审批"
         return False, ""
 
@@ -126,32 +141,8 @@ def requires_confirm(
             return True, "veto_window"  # 仍弹卡，但 confirm_autoresponder 可自动放行
         return True, f"不可逆操作 {tool_name} 需审批"
 
-    if trust_level <= TRUST_PROPOSE and tool_name not in READONLY_TOOLS:
-        # 提方案模式：写操作需批
-        writeish = {
-            "write_memory",
-            "save_artifact",
-            "rollback_artifact",
-            "write",
-            "edit",
-            "approve_proposal",
-            "create_project",
-            "skill_save",
-            "skill_update",
-            "routine_update",
-            "deliver_result",
-            "steer_agent",
-            "stop_agent",
-            "agent_pause",
-            "agent_resume",
-            "update_async_task",
-            "cancel_async_task",
-            "invoke_tool",
-            "ask_bot",
-            "report_to",
-        }
-        if tool_name in writeish:
-            return True, f"信任等级 1：{tool_name} 需审批"
+    if trust_level <= TRUST_PROPOSE and not is_readonly_call(tool_name,args):
+        return True, f"信任等级 1：{tool_name} 需审批"
 
     return False, ""
 

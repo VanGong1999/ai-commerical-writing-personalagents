@@ -39,3 +39,17 @@ describe("receipt", () => {
     assert.notEqual(r1.attestation, r2.attestation);
   });
 });
+
+it('acceptance provenance is persisted and bound to receipt attestation',()=>{
+ const base={runId:'proof',agentId:'a',status:'succeeded' as const,gateResults:[],artifactIds:[]};
+ const first=buildReceipt({...base,acceptance:{version:1,hash:'rules-v1'}});
+ const second=buildReceipt({...base,acceptance:{version:1,hash:'rules-v2'}});
+ assert.equal(first.acceptance?.hash,'rules-v1');assert.notEqual(first.attestation,second.attestation);
+});
+
+it('API acceptance identity is attested separately from local validation rules',()=>{
+ const input={runId:'api-proof',agentId:'a',status:'succeeded' as const,gateResults:[],artifactIds:[]};
+ const one=buildReceipt({...input,apiAcceptance:{version:1,hash:'api-one'}});
+ const two=buildReceipt({...input,apiAcceptance:{version:1,hash:'api-two'}});
+ assert.equal(one.apiAcceptance?.hash,'api-one');assert.notEqual(one.attestation,two.attestation);
+});

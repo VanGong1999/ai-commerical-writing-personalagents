@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Any, Optional
 from uuid import uuid4
 
-from sqlalchemy import Column, JSON
+from sqlalchemy import Column, JSON, LargeBinary
 from sqlmodel import Field, SQLModel
 
 
@@ -25,6 +25,7 @@ class Project(SQLModel, table=True):
     market: str = "cn"
     stage: str
     status: str = "active"
+    deleted_at: Optional[datetime] = None
     progress: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON))
     cover_meta: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON))
     budget_tokens: Optional[int] = None
@@ -41,6 +42,7 @@ class Artifact(SQLModel, table=True):
     type: str = Field(index=True)
     title: str
     status: str = "draft"
+    deleted_at: Optional[datetime] = None
     body_markdown: str = ""
     body_json: Optional[dict[str, Any]] = Field(default=None, sa_column=Column(JSON))
     schema_version: str = "1"
@@ -124,6 +126,27 @@ class Job(SQLModel, table=True):
     task_group_id: Optional[str] = Field(default=None, index=True)
     progress_pct: int = 0
     progress_stage: Optional[str] = None
+
+
+class JobWorkerLease(SQLModel, table=True):
+    job_id: str = Field(primary_key=True)
+    owner: str
+    execution_id: str
+    attempt: int
+    heartbeat_at: datetime = Field(default_factory=utcnow)
+    lease_until: datetime = Field(index=True)
+
+
+class KbJobSource(SQLModel, table=True):
+    job_id: str = Field(primary_key=True)
+    doc_id: str = Field(primary_key=True)
+    title: str = ''
+    admission: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON))
+    byte_admission: Optional[dict[str, Any]] = Field(default=None, sa_column=Column(JSON))
+    outcome: str = 'pending'
+    error: Optional[str] = None
+    receipt: Optional[dict[str, Any]] = Field(default=None, sa_column=Column(JSON))
+    updated_at: datetime = Field(default_factory=utcnow)
 
 
 class AgentRun(SQLModel, table=True):
@@ -1018,3 +1041,51 @@ class OntoScenario(SQLModel, table=True):
     forked_properties: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON))
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)
+
+
+class ManuscriptImport(SQLModel, table=True):
+    """Owned immutable source, reviewable plan and atomic import receipt."""
+    id: str = Field(default_factory=new_id,primary_key=True)
+    user_id: str = Field(index=True)
+    project_id: Optional[str] = Field(default=None,index=True)
+    source_deleted: bool = False
+    filename: str
+    encoding: str
+    split_mode: str
+    source_hash: str
+    text_hash: str
+    raw_source: bytes = Field(sa_column=Column(LargeBinary,nullable=False))
+    source_text: str
+    sections_json: list[dict[str,Any]] = Field(sa_column=Column(JSON))
+    warnings_json: list[str] = Field(default_factory=list,sa_column=Column(JSON))
+    preview_json: Optional[dict[str,Any]] = Field(default=None,sa_column=Column(JSON))
+    result_json: Optional[dict[str,Any]] = Field(default=None,sa_column=Column(JSON))
+    status: str = 'pending'
+    revision: int = 0
+    commit_request_id: Optional[str] = Field(default=None,index=True,unique=True)
+    commit_hash: Optional[str] = None
+    created_at: datetime = Field(default_factory=utcnow)
+    expires_at: datetime = Field(default_factory=lambda:utcnow()+timedelta(days=1))
+
+
+class BackupOperation(SQLModel, table=True):
+    """Owned bounded package cache and immutable restore/download receipts."""
+    id: str = Field(default_factory=new_id, primary_key=True)
+    user_id: str = Field(index=True)
+    kind: str
+    status: str = 'preparing'
+    package_hash: Optional[str] = None
+    schema_fingerprint: Optional[str] = None
+    package_bytes: bytes = Field(default=b'', sa_column=Column(LargeBinary, nullable=False))
+    package_size: int = 0
+    summary_json: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON))
+    preview_json: Optional[dict[str, Any]] = Field(default=None, sa_column=Column(JSON))
+    result_json: Optional[dict[str, Any]] = Field(default=None, sa_column=Column(JSON))
+    revision: int = 0
+    plan_hash: Optional[str] = None
+    request_id: Optional[str] = Field(default=None, unique=True, index=True)
+    request_hash: Optional[str] = None
+    error_code: Optional[str] = None
+    created_at: datetime = Field(default_factory=utcnow)
+    expires_at: datetime = Field(default_factory=lambda: utcnow()+timedelta(days=1))
+    completed_at: Optional[datetime] = None

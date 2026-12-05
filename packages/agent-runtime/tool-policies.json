@@ -1,0 +1,353 @@
+{
+  "version": 1,
+  "unknownEffect": "artifact_write",
+  "tools": {
+    "tool_search": {
+      "risk": "meta",
+      "effect": "none"
+    },
+    "tool_schema_get": {
+      "risk": "meta",
+      "effect": "none"
+    },
+    "tool_invoke": {
+      "risk": "meta",
+      "effect": "artifact_write"
+    },
+    "skill_list": {
+      "risk": "meta",
+      "effect": "none"
+    },
+    "skill_read": {
+      "risk": "meta",
+      "effect": "none"
+    },
+    "done_check": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "gate_run": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "artifact_create": {
+      "risk": "write",
+      "effect": "artifact_write"
+    },
+    "artifact_list": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "bible_read": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "memory_search": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "artifact_update": {
+      "risk": "write",
+      "effect": "artifact_write"
+    },
+    "project_get": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "diff_artifacts": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "export_doc": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "usage_log": {
+      "risk": "meta",
+      "effect": "none"
+    },
+    "job_enqueue": {
+      "risk": "write",
+      "effect": "job_enqueue"
+    },
+    "job_cancel": {
+      "risk": "write",
+      "effect": "job_enqueue"
+    },
+    "subagent_spawn": {
+      "risk": "write",
+      "effect": "artifact_write"
+    },
+    "stage_lock": {
+      "risk": "write",
+      "effect": "artifact_write"
+    },
+    "table_write": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "ontology_action": {
+      "risk": "write",
+      "effect": "artifact_write"
+    },
+    "ontology_query": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "bible_write": {
+      "risk": "write",
+      "effect": "artifact_write"
+    },
+    "memory_get": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "memory_list": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "memory_write": {
+      "risk": "write",
+      "effect": "memory_write"
+    },
+    "lesson_note": {
+      "risk": "write",
+      "effect": "memory_write"
+    },
+    "memory_merge": {
+      "risk": "write",
+      "effect": "memory_write"
+    },
+    "memory_grep": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "memory_freeze": {
+      "risk": "write",
+      "effect": "memory_write"
+    },
+    "kb_search": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "kb_read": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "kb_write_report": {
+      "risk": "write",
+      "effect": "artifact_write"
+    },
+    "web_search": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "checklist_open": {
+      "risk": "write",
+      "effect": "artifact_write"
+    },
+    "want_how_concretize": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "cool_stack_score": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "trope_coverage": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "option_enumerate": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "spec_pitch_validate": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "clip_candidate_extract": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "witness_suggest": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "voice_diversity_score": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "info_asymmetry_tag": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "ner_realworld": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "beat20_scaffold": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "midpoint_locator": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "paywall_slots": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "payoff_ledger": {
+      "risk": "write",
+      "effect": "memory_write",
+      "actionField": "action",
+      "readActions": [
+        "load",
+        "audit"
+      ],
+      "validActions": [
+        "load",
+        "audit",
+        "plant",
+        "payoff",
+        "replace"
+      ],
+      "entriesField": "entries",
+      "nonemptyEntriesAction": "replace",
+      "defaultAction": "audit"
+    },
+    "suspense_budget_check": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "outline_table": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "exchange_chain_step": {
+      "risk": "write",
+      "effect": "artifact_write"
+    },
+    "one_plus_one_suggest": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "hook_100word_check": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "scene_triple_validate": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "format_scene_header": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "same_loc_task_change_check": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "location_merge_suggest": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "speak_aloud_lint": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "speak_aloud_hint": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "line_split_attitude_info_subtext": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "ab_pingpong_detect": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "finger_simplify": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "prompt_render": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "prompt_validate_lock": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "prompt_4part_build": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "lapi_checklist": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "scan_banned_phrases": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "scan_length": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "scan_hook_present": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "regex_redline": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "decay_detect": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "duration_risk_flag": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "similarity_heuristic": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "fs_ls": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "fs_read": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "fs_write": {
+      "risk": "write",
+      "effect": "artifact_write"
+    },
+    "fs_edit": {
+      "risk": "write",
+      "effect": "artifact_write"
+    },
+    "fs_grep": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "fs_find": {
+      "risk": "read",
+      "effect": "none"
+    },
+    "bash": {
+      "risk": "write",
+      "effect": "artifact_write"
+    },
+    "payoff_ledger_read": {
+      "risk": "read",
+      "effect": "none"
+    }
+  }
+}

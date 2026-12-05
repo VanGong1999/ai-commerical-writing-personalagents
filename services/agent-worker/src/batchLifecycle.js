@@ -6,6 +6,7 @@
 import { checkSavedScene, checkLengthDecay, allPassed, manuscriptLength, sceneScriptLength, SCENE_SCRIPT_MIN_CHARS } from "@xiezuomanju/agent-runtime";
 import { isActiveCompletionArtifact } from "./completionArtifacts.js";
 import { api } from "./apiClient.js";
+import {ownsRetainedCandidate} from './retainedArtifacts.js';
 import { readProjectBible } from "./bibleMemory.js";
 import { bibleGraphSlice, extractManuscriptHookText, syncGraphsAfterBody } from "./storyGraphLifecycle.js";
 
@@ -160,7 +161,7 @@ export async function readSavedBodyDecay(scope) {
   return measureSavedBodyDecay(rows, scope);
 }
 
-function measureSavedBodyDecay(rows, { projectId, runId, agentId, input = {}, artifactId, ratio }) {
+function measureSavedBodyDecay(rows, { projectId, runId, agentId, input = {}, artifactId, ratio,retainedRecovery }) {
   const type = bodyTypeFor(input.format);
   const manuscripts = rows.filter(a => (!a.type || a.type === type) && (!a.projectId || a.projectId === projectId));
   const owner = a => a.createdByRunId ?? a.created_by_run_id;
@@ -184,7 +185,8 @@ function measureSavedBodyDecay(rows, { projectId, runId, agentId, input = {}, ar
     const active = manuscripts.filter(isActiveCompletionArtifact).sort((a, b) => episodeNo(a) - episodeNo(b));
     const candidates = active.filter(a => !targetEpisode || episodeNo(a) === targetEpisode);
     const owned = candidates.filter(a => runId && owner(a) === runId);
-    const eligible = owned.length ? owned : candidates.filter(a => input.reuseArtifactIds?.includes(a.id));
+    const eligible = owned.length ? owned : candidates.filter(a => ownsRetainedCandidate(retainedRecovery,a) ||
+      input.reuseArtifactIds?.includes(a.id) && input.reuseArtifactVersions?.[a.id]===a.version);
     const current = runId ? (eligible.length === 1 ? eligible[0] : undefined) : candidates.at(-1);
     if (current) series = [...active.filter(a => episodeNo(a) < episodeNo(current)), current];
   }
@@ -232,7 +234,7 @@ export function finalBodyLifecycle(post, artifacts, scope) {
 }
 
 // Refresh only evidence recorded by the gate tool. A post hook cannot prove that a required tool ran.
-export function finalBodyGateEvidence(prior = {}, post, artifacts, { runId, projectId }) {
+export function finalBodyGateEvidence(prior = {}, post, artifacts, { runId, projectId,retainedRecovery }) {
   if (!post?.decay) return prior;
   const evidence = { ...prior };
   const boundDecay = prior.length_decay;
@@ -252,7 +254,7 @@ export function finalBodyGateEvidence(prior = {}, post, artifacts, { runId, proj
   }
   const sceneBinding = prior.Schema?.evidence;
   if (sceneBinding?.source === "saved_scene") {
-    const scene = artifacts.find(a => a.id === sceneBinding.artifactId && a.createdByRunId === runId &&
+    const scene = artifacts.find(a => a.id === sceneBinding.artifactId && (a.createdByRunId === runId || ownsRetainedCandidate(retainedRecovery,a)) &&
       (!a.projectId || a.projectId === projectId) && a.type === "scene" && isActiveCompletionArtifact(a));
     const verified = checkSavedScene(scene?.bodyJson);
     if (scene) verified.evidence = { ...sceneBinding, version: scene.version };
@@ -366,8 +368,9 @@ async function writeChapterJournal({ projectId, artifact, ep, chars, publish }) 
   });
 }
 
-export async function runLifecycleHooks({ agentId, projectId, jobId, input, publish }) {
+export async function runLifecycleHooks({ agentId, projectId, jobId, input, publish,retainedRecovery }) {
   const result = { pre: null, post: null };
+  if (retainedRecovery) return result;
   if (isPreBodyAgent(agentId)) {
     result.pre = await ensureBiblePack({
       projectId,
@@ -378,7 +381,11 @@ export async function runLifecycleHooks({ agentId, projectId, jobId, input, publ
   return result;
 }
 
-export async function runPostLifecycleHooks({ agentId, projectId, runId, input, publish }) {
+export async function runPostLifecycleHooks({ agentId, projectId, runId, input, publish,retainedRecovery }) {
+  if (retainedRecovery) {
+    if (!BODY_AGENTS.has(agentId)) return null;
+    return bodyLifecycleResult(await readSavedBodyDecay({projectId,runId,agentId,input,retainedRecovery}),null);
+  }
   return afterBodyLifecycle({ projectId, agentId, runId, input, publish });
 }
 

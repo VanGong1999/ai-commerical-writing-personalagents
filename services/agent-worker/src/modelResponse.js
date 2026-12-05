@@ -51,7 +51,9 @@ export async function requestModelWithRecovery({ request, messages, compact, onC
   const repair = async error => {
     repairs++;
     messages.push({ role: 'user', content: `【模型协议修复】${error.message}。本次候选输出未执行任何工具。请保留原任务与约束，重发完整的正文或原生工具调用；不要输出私有推理代替答案。缩小单次工具参数，禁止补猜缺失参数。` });
-    await onRepair?.({ reason: 'model_response', attempt: repairs });
+    await onRepair?.({ reason: 'model_response', attempt: repairs,
+      message: String(error.message || 'invalid model response').slice(0, 1000),
+      ...(error.code ? {code:String(error.code).slice(0,100)} : {}) });
   };
   for (;;) {
     if (signal?.aborted) throw signal.reason || new Error('cancelled');

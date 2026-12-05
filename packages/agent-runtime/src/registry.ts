@@ -3,6 +3,7 @@ import type { AgentDef } from "./types.js";
 export const AGENT_REGISTRY: AgentDef[] = [
   {
     id: "orch.writing",
+    maxOutputTokens: 4096,
     persona: "执行主编",
     team: "编排",
     name: "写作编排器",
@@ -1169,7 +1170,7 @@ export const AGENT_REGISTRY: AgentDef[] = [
     name: "交换法01",
     description: "结果变指令的从0到1交换流",
     skillPath: "skills/duanju/ai_collab/exchange-01/SKILL.md",
-    tools: ["artifact_list", "prompt_render", "artifact_create", "gate_run", "usage_log"],
+    tools: ["artifact_list", "prompt_render", "artifact_create", "exchange_chain_step", "gate_run", "usage_log"],
     modelProfile: "fast",
     doneContract: [{ type: "gate_pass", gates: ["Schema"] }],
     format: ["*"],
@@ -1425,14 +1426,15 @@ export const AGENT_REGISTRY: AgentDef[] = [
   },
   {
     id: "topic.logline_title",
+    maxOutputTokens: 4096,
     persona: "片名一句话官",
     team: "选题",
     name: "片名与一句话",
     description: "直白片名+logline卖点",
     skillPath: "skills/deliver/logline/SKILL.md",
-    tools: ["artifact_list", "artifact_create", "gate_run", "usage_log"],
+    tools: ["artifact_list", "artifact_create", "artifact_update", "gate_run", "usage_log"],
     modelProfile: "fast",
-    doneContract: [{ type: "gate_pass", gates: ["Schema"] }],
+    doneContract: [{type:"artifact_count",artifact:"logline",min:1}, { type: "gate_pass", gates: ["Schema", "TitleClarityGate"] }],
     format: ["duanju", "manju", "short_novel"],
   },
   {
@@ -1546,7 +1548,7 @@ export const AGENT_REGISTRY: AgentDef[] = [
     name: "今日目标策展",
     description: "整理 3 条小而具体的今日写作目标",
     skillPath: "skills/memory/curator/SKILL.md",
-    tools: ["artifact_list", "project_get", "bible_write", "bible_read", "artifact_create", "gate_run", "usage_log"],
+    tools: ["artifact_list", "project_get", "bible_write", "memory_merge", "bible_read", "artifact_create", "gate_run", "usage_log"],
     modelProfile: "fast",
     doneContract: [{ type: "gate_pass", gates: ["ChunkPolicy"] }],
     format: ["*"],

@@ -204,43 +204,18 @@ def test_group_truth_source_cannot_override_private_memory_boundary():
             assert _truth_source_block(session, conv, {'truth_source_path': path}) == ''
 
 
-def test_bot_tool_discoveries_preserve_prior_prefix(monkeypatch):
-    import asyncio
-    from types import SimpleNamespace
-    from sqlalchemy.pool import StaticPool
-    from sqlmodel import SQLModel, create_engine
-    from app import bot_runtime
+def test_bot_tool_discoveries_preserve_prior_prefix():
     from app.models import Bot
-    from app.routers import personal_agent as pa
-
-    extras = sorted(set(pa._TOOL_INDEX) - pa._CORE_NAMES - {'search_tools', 'invoke_tool', 'tool_invoke'})
-    discovered = [extras[-1], extras[0]]
-    snapshots = []
-    async def chat(*args, **kwargs):
-        snapshots.append(kwargs['tools'])
-        turn = len(snapshots)
-        calls = [{'id': f'call-{turn}', 'type': 'function', 'function': {'name': 'tool_search', 'arguments': '{"query":"knowledge"}'}}] if turn <= 2 else []
-        return SimpleNamespace(content='' if calls else '完成', tool_calls=calls, model='test',
-                               prompt_tokens=0, completion_tokens=0, raw={'choices': [{'finish_reason': 'stop'}]})
-    async def tool(*args, **kwargs):
-        return 'discovered', {'load': [discovered.pop(0)]}
-    async def emit(*args):
-        pass
-    monkeypatch.setattr(bot_runtime, 'chat_completion', chat)
-    monkeypatch.setattr(bot_runtime, 'execute_bot_tool', tool)
-    monkeypatch.setattr(bot_runtime, 'build_bot_system_prompt', lambda *args: ('static', []))
-    monkeypatch.setattr(bot_runtime, 'tools_for_bot', lambda *args: pa.CORE_SUPERVISOR_TOOLS)
-    monkeypatch.setattr(pa, '_load_history', lambda *args, **scope: [])
-    monkeypatch.setattr(pa, '_append_message', lambda *args, **kwargs: None)
-    monkeypatch.setattr(pa, '_append_run_step', lambda *args, **kwargs: None)
-    monkeypatch.setattr(pa, '_audit_safe', lambda *args, **kwargs: None)
-    isolated = create_engine('sqlite://', connect_args={'check_same_thread': False}, poolclass=StaticPool)
-    SQLModel.metadata.create_all(isolated)
-    with Session(isolated) as session:
-        conv = Conversation(user_id='u')
-        session.add(conv); session.commit()
-        asyncio.run(bot_runtime._run_bot_turn_impl(session, conv, Bot(id='b', name='B'), emit, skip_inbox=True))
-    assert len(snapshots) == 3
-    assert snapshots[1][:len(snapshots[0])] == snapshots[0]
-    assert snapshots[2][:len(snapshots[1])] == snapshots[1]
-    assert snapshots[2][-1]['function']['name'] == extras[0]
+    from app.personal_agent.catalog import SUPERVISOR_TOOLS_ALL, CORE_SUPERVISOR_TOOLS, _TOOL_INDEX, _CORE_NAMES
+    from app.personal_agent.confirmations.discovery import append_discovered
+    # Schema ordering is deterministic and can be verified against the real
+    # catalog without replacing a provider response or the dispatch handler.
+    bot = Bot(name='目录排序',trust_level=2)
+    extras = sorted(set(_TOOL_INDEX)-_CORE_NAMES-{'search_tools','invoke_tool','tool_invoke'})
+    order=[]
+    first=append_discovered(bot,CORE_SUPERVISOR_TOOLS,SUPERVISOR_TOOLS_ALL,set(),order)
+    second=append_discovered(bot,CORE_SUPERVISOR_TOOLS,SUPERVISOR_TOOLS_ALL,{extras[-1]},order)
+    third=append_discovered(bot,CORE_SUPERVISOR_TOOLS,SUPERVISOR_TOOLS_ALL,{extras[-1],extras[0]},order)
+    assert second[:len(first)]==first
+    assert third[:len(second)]==second
+    assert third[-1]['function']['name']==extras[0]

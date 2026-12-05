@@ -1,3 +1,4 @@
+import {apiAcceptanceHeaders,isAcceptanceFailure,poisonApiAcceptance,acceptanceFailure,assertApiAcceptanceActive} from './apiAcceptanceContext.js';
 import { config } from "./config.js";
 import {retryRejectedModelRequest,abortableDelay} from './requestRetry.js';
 
@@ -40,6 +41,7 @@ function uncertainMutation(path, cause) {
 
 async function req(path, init, readOnlyPost = false) {
   // 读取可重试；非幂等写入发生连接丢失时保留不确定结果，交由核查恢复。
+  assertApiAcceptanceActive();
   const { retryAttempts, retryBackoffMs, ...fetchInit } = init || {};
   const readOnly = readOnlyPost || ["GET", "HEAD", "OPTIONS"].includes(String(fetchInit.method || "GET").toUpperCase());
   // Mutations may have committed even when the response is lost. Only reads retry.
@@ -47,10 +49,9 @@ async function req(path, init, readOnlyPost = false) {
   const backoffBase = Number(retryBackoffMs || 2000);
   let lastError;
   for (let attempt = 0; attempt < attempts; attempt += 1) {
+    fetchInit.signal?.throwIfAborted();
     if (attempt > 0) {
-      await new Promise((resolve) =>
-        setTimeout(resolve, Math.min(20_000, backoffBase * attempt) + Math.floor(Math.random() * 800)),
-      );
+      await abortableDelay(Math.min(20_000, backoffBase * attempt) + Math.floor(Math.random() * 800),fetchInit.signal);
     }
     try {
       const res = await fetch(`${config.apiBase}/api/v1${path}`, {
@@ -59,11 +60,15 @@ async function req(path, init, readOnlyPost = false) {
           "Content-Type": "application/json",
           ...(process.env.LOCAL_API_TOKEN ? {"X-XZM-Local-Token": process.env.LOCAL_API_TOKEN} : {}),
           ...(fetchInit?.headers || {}),
+          ...apiAcceptanceHeaders(path),
         },
       });
       if (res.status === 429 || res.status === 503) {
         const text = await res.text().catch(() => "");
         const body = parseJsonSafe(text) || {};
+        const acceptance=typeof body.detail==='object'?body.detail:body;
+        if(isAcceptanceFailure(acceptance))throw poisonApiAcceptance(acceptanceFailure(acceptance.code,acceptance.message||'API 验收版本不可用。'));
+
         if (res.status === 503 && !['local_queue_timeout','local_capacity','provider_rate_limited','rate_limited'].includes(body.code)) {
           if (!readOnly) throw uncertainMutation(path,new Error(body.message || body.detail || 'HTTP 503'));
           lastError=new Error(`503 ${path}（服务暂时不可用）`);
@@ -114,18 +119,45 @@ async function req(path, init, readOnlyPost = false) {
       }
       if (!res.ok) {
         const text = await res.text();
-        throw new Error(`${res.status} ${path}: ${text}`);
+        const envelope = parseJsonSafe(text) || {};
+        const detail = envelope.detail && typeof envelope.detail === "object" ? envelope.detail : envelope;
+        if(isAcceptanceFailure(detail))throw poisonApiAcceptance(acceptanceFailure(detail.code,detail.message||'API 验收版本发生变化。'));
+        if (res.status===409 && detail.error==='memory_conflict') {
+          const error=new Error(`409 ${path}: memory_conflict; reread the current version before an explicit merge.`);
+          error.code='memory_conflict';error.status=409;error.detail=detail;
+          throw error;
+        }
+        if (["kb_content_changed","kb_source_ambiguous"].includes(detail.code)) {
+          const error=Object.assign(new Error(detail.message || detail.code),{code:detail.code,status:res.status,retryable:false});throw error;
+        }
+        if (detail.code === "context_budget_exceeded") {
+          const error = new Error(detail.message || "完整请求超出上下文预算；请拆分任务后重试。");
+          error.code = detail.code;
+          error.retryable = false;
+          throw error;
+        }
+        throw Object.assign(new Error(`${res.status} ${path}: ${text}`),{status:res.status,
+          retryable:res.status>=500 || [408,425,429].includes(res.status)});
       }
       if (res.status === 204) return null;
+      if(['/memory/search','/memory/tree'].includes(path.split('?',1)[0])){
+        try{return await res.json();}catch(error){
+          if(error instanceof SyntaxError)throw Object.assign(new Error('invalid_memory_lookup_response'),{
+            code:'invalid_memory_lookup_response',status:res.status,retryable:false});
+          throw error;
+        }
+      }
       return res.json();
     } catch (error) {
+      if(isAcceptanceFailure(error))throw poisonApiAcceptance(error);
       if (error?.name === "AbortError") {
         throw error;
       }
       if (error instanceof RateLimitedApiError) {
         throw error;
       }
-      const isNetwork = error instanceof TypeError || /fetch failed|ECONNRESET|ECONNREFUSED|aborted/i.test(String(error?.message || error));
+      const hasHTTPStatus=Number.isInteger(error?.status)&&error.status>=100&&error.status<=599;
+      const isNetwork = !hasHTTPStatus && (error instanceof TypeError || /fetch failed|ECONNRESET|ECONNREFUSED|aborted/i.test(String(error?.message || error)));
       if (isNetwork && !readOnly) throw uncertainMutation(path, error);
       if (isNetwork && attempt < attempts - 1) {
         lastError = error;
@@ -166,7 +198,15 @@ export const ARTIFACT_TO_OBJECT_TYPE = {
   character_graph: "CharacterRelation",
 };
 
+function kbPageQuery(opts={}) {
+ const params=new URLSearchParams({offset:String(opts.offset ?? 0),limit:String(opts.limit ?? 6000)});
+ for(const name of ['query','expected_hash','max_bytes'])if(opts[name]!=null)params.set(name,String(opts[name]));
+ return params;
+}
+
 export const api = {
+  getAcceptanceEnvironment:()=>req("/acceptance/environment",{retryAttempts:1}),
+  getRevalidationAdmission:(run,job)=>req(`/runs/${encodeURIComponent(run)}/revalidation-admission?${new URLSearchParams({job_id:job})}`,{retryAttempts:1}),
   knowledgeRole: (run, job) => req(`/runs/${encodeURIComponent(run)}/knowledge-role?${new URLSearchParams({job_id:job})}`),
   knowledgeReports: async (run, job, version) => {
     const result = await req(`/runs/${encodeURIComponent(run)}/knowledge-outputs?${new URLSearchParams({job_id:job,version,evidence:"true"})}`);
@@ -190,7 +230,7 @@ export const api = {
   knowledgeCitations: (run, job, roleVersion, citations) =>
     req(`/runs/${encodeURIComponent(run)}/knowledge-citations?${new URLSearchParams({job_id:job})}`,
       {method:"POST", body:JSON.stringify({roleVersion, citations})}, true),
-  knowledgePage: (run, job, doc, offset, limit, version) => req(`/runs/${encodeURIComponent(run)}/knowledge-doc/${encodeURIComponent(doc)}?${new URLSearchParams({job_id:job,offset,limit,version})}`),
+  knowledgePage: (run, job, doc, offset, limit, version, opts={}) => req(`/runs/${encodeURIComponent(run)}/knowledge-doc/${encodeURIComponent(doc)}?${new URLSearchParams({job_id:job,version,...Object.fromEntries(kbPageQuery({...opts,offset,limit}))})}`),
   knowledgeSearch: (run, job, q, limit, version) => req(`/runs/${encodeURIComponent(run)}/knowledge-search?${new URLSearchParams({job_id:job,q,limit,version})}`),
   listProposals: () => req("/task-proposals"),
   saveProposalChecklist: (projectId,runId,body) => req(`/projects/${projectId}/runs/${runId}/proposal-checklist`, {method:"POST",body:JSON.stringify(body)}),
@@ -217,6 +257,10 @@ export const api = {
     ),
   listArtifacts: (projectId, type) =>
     req(`/projects/${projectId}/artifacts${type ? `?type=${encodeURIComponent(type)}` : ""}`),
+  listRunArtifactMetadata: (runId,{controlRunId,parentRunId,signal}={}) => {
+    const query=controlRunId&&controlRunId!==runId ? `?child_run_id=${encodeURIComponent(runId)}&parent_run_id=${encodeURIComponent(parentRunId || '')}` : '';
+    return req(`/runs/${encodeURIComponent(controlRunId || runId)}/artifact-metadata${query}`,{signal});
+  },
   ontologySubmit: (body) =>
     req(`/ontology/actions/submit`, {
       method: "POST",
@@ -317,27 +361,34 @@ export const api = {
     if (opts.storeId) qs.set("store_id", opts.storeId);
     if (opts.projectId) qs.set("project_id", opts.projectId);
     const q = qs.toString();
-    return req(`/memory/tree${q ? `?${q}` : ""}`);
+    return req(`/memory/tree${q ? `?${q}` : ""}`,{signal:opts.signal});
   },
   getMemoryFile: (path) => req(`/memory/file?path=${encodeURIComponent(path)}`),
+  getMemoryPage: (path, opts = {}) => req(`/memory/page?${new URLSearchParams(Object.entries({path,...opts}).filter(([,v])=>v!==undefined && v!==null))}`),
+  getLedgerPage: (path, opts = {}) => req(`/memory/ledger-page?${new URLSearchParams(Object.entries({path,...opts}).filter(([,v])=>v!==undefined && v!==null))}`),
   putMemoryFile: (body) =>
     req(`/memory/file`, { method: "PUT", body: JSON.stringify(body) }),
   /**
    * CAS 写入：带 expected_hash；409 时抛出含 current 的错误对象。
    */
   putMemoryFileCas: async (body) => {
+    assertApiAcceptanceActive();
     let res, text;
     try {
       res = await fetch(`${config.apiBase}/api/v1/memory/file`, {
         method: "PUT",
-        headers: { "Content-Type": "application/json", ...(process.env.LOCAL_API_TOKEN ? {"X-XZM-Local-Token": process.env.LOCAL_API_TOKEN} : {}) },
+        headers: { "Content-Type": "application/json", ...(process.env.LOCAL_API_TOKEN ? {"X-XZM-Local-Token": process.env.LOCAL_API_TOKEN} : {}), ...apiAcceptanceHeaders("/memory/file") },
         body: JSON.stringify(body),
       });
       text = await res.text();
     } catch (error) {
+      if(isAcceptanceFailure(error))throw poisonApiAcceptance(error);
       // A lost response does not prove the mutation failed. Inspect before retrying.
       throw uncertainMutation("/memory/file", error);
     }
+    const acceptanceBody=parseJsonSafe(text)||{};
+    const acceptance=typeof acceptanceBody.detail==='object'?acceptanceBody.detail:acceptanceBody;
+    if(isAcceptanceFailure(acceptance))throw poisonApiAcceptance(acceptanceFailure(acceptance.code,acceptance.message||'API 验收版本发生变化，写入未执行。'));
     if ([502, 503, 504].includes(res.status)) {
       throw uncertainMutation("/memory/file", new Error(`HTTP ${res.status}`));
     }
@@ -368,7 +419,7 @@ export const api = {
     if (opts.storeId) qs.set("store_id", opts.storeId);
     if (opts.projectId) qs.set("project_id", opts.projectId);
     if (opts.limit) qs.set("limit", String(opts.limit));
-    return req(`/memory/search?${qs}`, { method: "POST" });
+    return req(`/memory/search?${qs}`, {method:"POST",signal:opts.signal},true);
   },
   listMemoryStores: (projectId) =>
     req(`/memory/stores${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`),
@@ -391,8 +442,8 @@ export const api = {
   listKbDocs: () => req(`/kb/docs`),
   getKbDoc: (id) => req(`/kb/docs/${encodeURIComponent(id)}`),
   /** 蒸馏 knowledge/ 语料（kb_search 命中的 id/path） */
-  getKnowledgeDoc: (id, opts = {}) => req(`/kb/knowledge/docs/${encodeURIComponent(String(id || "").replace(/^\/+/, ""))}?${new URLSearchParams({ offset: String(opts.offset ?? 0), limit: String(opts.limit ?? 6000) })}`),
-  getKbDocText: (id, opts = {}) => req(`/kb/docs/${encodeURIComponent(id)}/text?${new URLSearchParams({ offset: String(opts.offset ?? 0), limit: String(opts.limit ?? 6000) })}`),
+  getKnowledgeDoc: (id, opts = {}) => req(`/kb/knowledge/docs/${encodeURIComponent(String(id || "").replace(/^\/+/, ""))}?${kbPageQuery(opts)}`),
+  getKbDocText: (id, opts = {}) => req(`/kb/docs/${encodeURIComponent(id)}/text?${kbPageQuery(opts)}`),
   searchUploadedKb: (q) => req(`/kb/search?${new URLSearchParams({ q, includeWeb: "false" })}`),
   dispatchBatch: (projectId, runId) => req(`/autopilot/start?project_id=${encodeURIComponent(projectId)}`, {
     method:"POST",body:JSON.stringify({dispatcherRunId:runId})
@@ -438,6 +489,7 @@ export const api = {
     }, {signal:init.signal, maxWaitMs:maxWaitMs ?? Number(process.env.AGENT_MODEL_RETRY_MAX_WAIT_MS || 120000),
       maxAttempts:maxAttempts ?? Number(process.env.AGENT_MODEL_RETRY_MAX_ATTEMPTS || 12), onRetry});
   },
+  getContextBudget: async () => (await req("/llm/providers")).contextBudget,
   getLlmGovernor: () => req("/internal/llm-governor").catch(() => null),
   reportLlmGovernor: (body) =>
     req("/internal/llm-governor/report", {
@@ -506,6 +558,9 @@ export const api = {
     if (opts.agent_id) qs.set("agent_id", opts.agent_id);
     if (opts.offset != null) qs.set("offset", String(opts.offset));
     if (opts.limit != null) qs.set("limit", String(opts.limit));
+    for (const key of ["char_offset", "max_chars", "expected_hash"]) {
+      if (opts[key] != null) qs.set(key, String(opts[key]));
+    }
     return req(`/fs/read?${qs}`);
   },
   fsWrite: (body) => req(`/fs/write`, { method: "PUT", body: JSON.stringify(body) }),

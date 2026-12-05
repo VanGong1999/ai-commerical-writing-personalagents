@@ -66,6 +66,7 @@ SYSTEM_BOTS: list[dict[str, Any]] = [
             "bot_list",
             "bot_inspect",
             "routine_audit",
+            "chat_audit",
             "agent_ps",
             "agent_inspect",
             "agent_pause",
@@ -141,21 +142,16 @@ def ensure_bot_memory(session: Session, bot: Bot) -> None:
 
 
 def seed_system_bots(session: Session) -> list[Bot]:
-    """幂等写入系统 Bot（幕僚长、蛋博士）。"""
+    """Create missing system Bots; reads must preserve author settings and timestamps."""
     out: list[Bot] = []
     for spec in SYSTEM_BOTS:
         row = session.get(Bot, spec["id"])
-        payload = {k: v for k, v in spec.items() if k != "id"}
-        payload["updated_at"] = utcnow()
-        if row:
-            for k, v in payload.items():
-                setattr(row, k, v)
-            session.add(row)
-        else:
+        if row is None:
+            payload = {k: v for k, v in spec.items() if k != "id"}
             row = Bot(id=spec["id"], **payload)
             session.add(row)
-        session.commit()
-        session.refresh(row)
+            session.commit()
+            session.refresh(row)
         ensure_bot_memory(session, row)
         out.append(row)
     _seed_eggbot_routines(session)
@@ -210,11 +206,7 @@ def _seed_eggbot_routines(session: Session) -> None:
             trigger_type="schedule",
             quiet_policy=s["quiet_policy"],
         )
-        if row:
-            for k, v in data.items():
-                setattr(row, k, v)
-            session.add(row)
-        else:
+        if row is None:
             session.add(ScheduledTask(id=s["id"], **data))
     session.commit()
 

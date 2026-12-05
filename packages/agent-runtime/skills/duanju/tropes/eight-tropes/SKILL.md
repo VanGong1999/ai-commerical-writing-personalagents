@@ -22,3 +22,12 @@ agent: TropeKeywordAgent
 
 ## 输出
 用 artifact_create 保存 other，在 bodyJson.trope_plan 写 primary、secondary 数组与 visual_beat。无适用项时 primary 留空、secondary 填 []，用 no_fit_reason 写明理由。用户明确要求带标签的练习时（require_trope_tag=true）须交付一个真实类别与动作。Schema 传本次 artifactId。trope_coverage 或 EightTropeCoverage 可选，只统计不同的标注，不据此增删场面。
+
+
+## 步骤
+
+先逐场读取现有动作，再匹配适用类别，检查动作是否有明确参与者及后果。只对用户授权的场次提出补充，保存标注后核对 Schema。
+
+## 硬约束
+
+真实记录无适用标签的场面。作者明确要求练习时采用可见动作体现类别，不以标签覆盖率代替叙事质量，不越过输入范围改写后续剧情。

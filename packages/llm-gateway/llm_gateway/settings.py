@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
+
+from pydantic import Field
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -29,5 +31,10 @@ class GatewaySettings(BaseSettings):
     embedding_base_url: str = ""
     embedding_api_key: str = ""
     embedding_model: str = "text-embedding-3-small"
+
+    llm_context_window_tokens: int = Field(default=32768, ge=512)
+    llm_model_context_windows: dict[str, Annotated[int, Field(ge=512)]] = Field(default_factory=dict)
+    llm_context_output_reserve_tokens: int = Field(default=8192, ge=1)
+    llm_context_safety_margin_tokens: int = Field(default=1024, ge=0)
 
     request_timeout_s: float = 120.0

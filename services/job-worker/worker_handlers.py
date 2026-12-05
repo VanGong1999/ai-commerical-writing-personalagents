@@ -11,6 +11,8 @@ from sqlmodel import Session, select
 
 from app.crypto import decrypt_secret
 from app.llm_service import chat_completion
+from app.kb_work_scope import KbSourceRevoked, KbSourceBytesChanged
+from sqlalchemy import update
 from app.models import AgentRun, Artifact, Job, KnowledgeDoc, MemoryVersion, RunDigest, TaskProposal, UsageEvent, new_id
 from app.personal_agent_output import IncompleteAgentOutput, actual_usage, validate_agent_output
 from app.usage_attribution import DIGEST_EVENT_PREFIX, record_model_usage
@@ -156,76 +158,85 @@ def _parse_json_object(text: str) -> dict[str, Any]:
     return {"raw": text}
 
 
+def _admit_kb_source(session, job):
+    from app.kb_work_scope import SourceFence
+    doc = session.exec(select(KnowledgeDoc).where(KnowledgeDoc.id == (job.payload or {}).get('docId'),
+        KnowledgeDoc.user_id == job.user_id).execution_options(populate_existing=True)).first()
+    try:
+        with session.no_autoflush:
+            fence = SourceFence.capture(session, doc, job)
+            fence.guard()
+    except KbSourceRevoked as exc:
+        session.rollback()
+        raise JobCancelledError(str(exc)) from exc
+    return doc
+
+
+def _kb_status(session, identity, owner, binding, status, *, job_id=None, attempt=None, execution_id=None):
+    # Conditional SQL cannot resurrect a deleted ORM row or overwrite a new owner.
+    from sqlalchemy import or_
+    from app.job_worker_lease import lease_condition
+    attempt_valid = select(Job.id).where(Job.id == job_id, Job.user_id == owner, Job.attempts == attempt,
+        Job.payload['kbExecutionId'].as_string() == execution_id,
+        or_(Job.payload['workerExecutionId'].as_string().is_(None),
+            lease_condition(job_id, execution_id))).exists() if job_id else True
+    session.execute(update(KnowledgeDoc).where(KnowledgeDoc.id == identity, attempt_valid,
+        KnowledgeDoc.user_id == owner, KnowledgeDoc.storage_uri == binding[0], KnowledgeDoc.hash == binding[1])
+        .values(status=status).execution_options(synchronize_session=False))
+    session.commit()
+
+
 async def handle_kb_ingest(session: Session, job: Job) -> None:
     from kb_pipeline import ingest_document
-
-    doc_id = (job.payload or {}).get("docId")
-    doc = session.get(KnowledgeDoc, doc_id) if doc_id else None
-    if not doc:
-        raise RuntimeError("kb doc not found")
-    publish_job_event(job.id, {"type": "token", "text": f"解析文档《{doc.title}》…\n"})
+    doc_id = (job.payload or {}).get('docId')
+    doc = _admit_kb_source(session, job)
+    owner = job.user_id
+    attempt = job.attempts
+    execution = (job.payload or {}).get('kbExecutionId')
+    binding = (doc.storage_uri, doc.hash)
     try:
         await ingest_document(session, doc, job)
+    except KbSourceRevoked as exc:
+        session.rollback()
+        _kb_status(session, doc_id, owner, binding, 'failed', job_id=job.id, attempt=attempt, execution_id=execution)
+        raise JobCancelledError(str(exc)) from exc
     except Exception:
         session.rollback()
-        doc.status = "failed"
-        session.add(doc)
-        session.commit()
+        _kb_status(session, doc_id, owner, binding, 'failed', job_id=job.id, attempt=attempt, execution_id=execution)
         raise
-    publish_job_event(job.id, {"type": "token", "text": "入库完成。\n"})
+    publish_job_event(job.id, {'type':'token','text':'入库完成。\n'})
 
 
 async def handle_kb_analyze(session: Session, job: Job) -> None:
     from kb_pipeline import analyze_document
-
-    doc_id = (job.payload or {}).get("docId")
-    doc = session.get(KnowledgeDoc, doc_id) if doc_id else None
-    if not doc:
-        raise RuntimeError("kb doc not found")
-    doc.status = "analyzing"
-    session.add(doc)
-    session.commit()
-    publish_job_event(job.id, {"type": "token", "text": f"开始拆书分析《{doc.title}》…\n"})
+    doc_id = (job.payload or {}).get('docId')
+    doc = _admit_kb_source(session, job)
+    owner = job.user_id
+    attempt = job.attempts
+    execution = (job.payload or {}).get('kbExecutionId')
+    binding = (doc.storage_uri, doc.hash)
+    _kb_status(session, doc_id, owner, binding, 'analyzing', job_id=job.id, attempt=attempt, execution_id=execution)
     try:
         await analyze_document(session, doc, job)
+    except KbSourceRevoked as exc:
+        session.rollback()
+        _kb_status(session, doc_id, owner, binding, 'failed' if isinstance(exc, KbSourceBytesChanged) else 'ready', job_id=job.id, attempt=attempt, execution_id=execution)
+        raise JobCancelledError(str(exc)) from exc
     except JobCancelledError:
         session.rollback()
-        doc.status = "ready"
-        session.add(doc)
-        session.commit()
+        _kb_status(session, doc_id, owner, binding, 'ready', job_id=job.id, attempt=attempt, execution_id=execution)
         raise
-    except Exception as exc:  # noqa: BLE001
-        # 分析中途失败也必须把文档状态重置，避免永远卡在 analyzing。
+    except Exception:
         session.rollback()
-        doc.status = "failed"
-        session.add(doc)
-        session.commit()
-        publish_job_event(job.id, {"type": "token", "text": f"分析失败：{exc}\n"})
+        _kb_status(session, doc_id, owner, binding, 'failed', job_id=job.id, attempt=attempt, execution_id=execution)
         raise
-    doc.status = "ready"
-    session.add(doc)
-    session.commit()
-    publish_job_event(job.id, {"type": "token", "text": "分析报告已生成。\n"})
+    _kb_status(session, doc_id, owner, binding, 'ready', job_id=job.id, attempt=attempt, execution_id=execution)
+    publish_job_event(job.id, {'type':'token','text':'分析报告已生成。\n'})
 
 
 async def handle_kb_reindex_all(session: Session, job: Job) -> None:
-    """全量重建上传文档的持久化全文检索索引（kb_fts + kb_doc_vector）。"""
-    from kb_pipeline import _extract_text_from_storage
-    from kb_retrieval import index_document
-
-    docs = list(session.exec(select(KnowledgeDoc)).all())
-    ok = 0
-    for d in docs:
-        try:
-            text = _extract_text_from_storage(d)
-            index_document(d.id, d.title, text)
-            ok += 1
-        except Exception as exc:  # noqa: BLE001
-            publish_job_event(job.id, {"type": "token", "text": f"索引失败《{d.title}》：{exc}\n"})
-    job.result_ref = json.dumps({"reindexed": ok, "total": len(docs)}, ensure_ascii=False)
-    session.add(job)
-    session.commit()
-    publish_job_event(job.id, {"type": "token", "text": f"全文索引重建完成：{ok}/{len(docs)}\n"})
+    from kb_reindex import run_reindex
+    await run_reindex(session, job)
 
 
 async def handle_knowledge_reindex(session: Session, job: Job) -> None:

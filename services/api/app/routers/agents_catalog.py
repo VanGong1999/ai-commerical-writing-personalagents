@@ -16,6 +16,7 @@ from sqlmodel import Session, select
 
 from ..knowledge_colleague import catalog as role_catalog, resolve_agent
 from ..db import get_session
+from ..project_lifecycle import guard_project_write, guard_artifact_write
 from ..llm_service import resolve_default_model
 from ..models import AgentRun, Artifact, Job, Project, new_id, utcnow
 from ..queue import enqueue_job, get_fleet_state, put_fleet_state, publish_job_event
@@ -256,6 +257,7 @@ def _personal_agent_block() -> dict:
 def agents_overview(project_id: str | None = None, session: Session = Depends(get_session)) -> dict:
     """智能体全景：Personal Agent + 统计 + Agents + Tools + Workflows + Skills 计数。"""
     from ..tool_catalog_meta import tools_catalog_for, lookup_tool
+    from ..tool_policies import native_tool_names
 
     agents = role_catalog(session, project_id)
     # 补全 tools 元数据摘要
@@ -286,9 +288,10 @@ def agents_overview(project_id: str | None = None, session: Session = Depends(ge
         for fmt, stages in graphs.items()
     }
 
-    # 收集所有领域工具名
-    all_tool_names: list[str] = []
-    seen: set[str] = set()
+    # Deferred native capabilities also belong in the inventory. This does not
+    # grant any agent permission to execute them.
+    all_tool_names: list[str] = list(native_tool_names())
+    seen: set[str] = set(all_tool_names)
     for a in agents:
         for t in a.get("tools") or []:
             if t not in seen:
@@ -297,6 +300,10 @@ def agents_overview(project_id: str | None = None, session: Session = Depends(ge
 
     skills_count = _count_skills()
     personal = _personal_agent_block()
+    tools_by_id = {tool['id']:tool for tool in tools_catalog_for(all_tool_names)}
+    for tool in personal.get('tools') or []:
+        detail = lookup_tool(tool.get('id'))
+        tools_by_id.setdefault(detail['id'], detail)
 
     return {
         "personalAgent": personal,
@@ -304,16 +311,14 @@ def agents_overview(project_id: str | None = None, session: Session = Depends(ge
             "personalAgents": 1,
             "domainAgents": len(agents),
             "skills": skills_count,
-            "tools": len(all_tool_names) + len(personal.get("tools") or []),
+            "tools": len(tools_by_id),
             "workflows": len(workflows),
             "byTeam": dict(sorted(by_team.items(), key=lambda x: -x[1])),
             "byFormat": by_format,
             "byModelProfile": by_profile,
         },
         "agents": agents,
-        "toolsCatalog": tools_catalog_for(all_tool_names) + [
-            lookup_tool(t.get("id")) for t in (personal.get("tools") or [])
-        ],
+        "toolsCatalog": list(tools_by_id.values()),
         "workflows": workflows,
         "skillCount": skills_count,
         "hint": "工作台「智能体图鉴」消费本接口；详情弹窗可再拉 /agents/skills/{id}。",
@@ -893,6 +898,7 @@ def _sync_fleet_artifact(session: Session, state: dict[str, Any]) -> None:
     art = session.get(Artifact, art_id)
     if not art:
         return
+    guard_artifact_write(session, art)
     art.body_json = state
     art.body_markdown = state.get("mergeMarkdown") or json.dumps(state, ensure_ascii=False)
     art.updated_at = utcnow()
@@ -982,6 +988,7 @@ def _write_merged_artifact(session: Session, fleet_id: str, state: dict[str, Any
     project_id = str(state.get("projectId") or "")
     if not project_id:
         return state
+    guard_project_write(session, project_id)
     art = Artifact(
         id=new_id(),
         project_id=project_id,
@@ -1072,6 +1079,7 @@ def create_fleet_impl(
     if len(body.members) > MAX_FLEET_MEMBERS:
         raise HTTPException(400, f"members exceeds max {MAX_FLEET_MEMBERS}")
 
+    guard_project_write(session, body.projectId)
     project = session.get(Project, body.projectId)
     if not project:
         raise HTTPException(404, "project not found")
@@ -1247,6 +1255,14 @@ def pump_deferred_fleets(session: Session) -> int:
             deferred = list(state.get("deferredIndexes") or [])
             if not deferred:
                 continue
+            try:
+                guard_artifact_write(session, art)
+            except HTTPException as exc:
+                code = exc.detail.get("code") if isinstance(exc.detail, dict) else None
+                if exc.status_code == 404 or code in {"project_trashed", "artifact_trashed"}:
+                    session.rollback()
+                    continue
+                raise
             reports = list(state.get("reports") or [])
             still: list[int] = []
             for index in deferred:

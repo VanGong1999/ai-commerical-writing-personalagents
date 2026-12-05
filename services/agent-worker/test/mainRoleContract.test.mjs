@@ -1,3 +1,6 @@
+import {beforeEach as beforeApiAcceptance} from 'node:test';
+import {apiProof,installApiAcceptance} from './helpers/apiAcceptance.mjs';
+beforeApiAcceptance(t=>installApiAcceptance(t));
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync, mkdtempSync, rmSync} from 'node:fs';
@@ -124,7 +127,7 @@ test('pipeline role discovery and indirect invoke respect the narrow scope',asyn
 });
 
 test('worker S0 presents the stage, proves format and chunk, and delivers without a new artifact',async t=>{
-  for(const key of Object.keys(api)) if(typeof api[key]==='function') t.mock.method(api,key,async()=>[]);
+  for(const key of Object.keys(api)) if(key!=='getAcceptanceEnvironment' && typeof api[key]==='function') t.mock.method(api,key,async()=>[]);
   const oldRoot=process.env.AGENT_SESSION_ROOT;
   const root=mkdtempSync(join(tmpdir(),'s0-contract-'));
   process.env.AGENT_SESSION_ROOT=root;
@@ -150,7 +153,7 @@ test('worker S0 presents the stage, proves format and chunk, and delivers withou
 });
 
 test('genre job repairs a missing Schema by reading the existing report and never creates another',async t=>{
-  for(const key of Object.keys(api)) if(typeof api[key]==='function') t.mock.method(api,key,async()=>[]);
+  for(const key of Object.keys(api)) if(key!=='getAcceptanceEnvironment' && typeof api[key]==='function') t.mock.method(api,key,async()=>[]);
   const oldRoot=process.env.AGENT_SESSION_ROOT;
   const root=mkdtempSync(join(tmpdir(),'genre-contract-'));
   process.env.AGENT_SESSION_ROOT=root;

@@ -117,7 +117,16 @@ def _http(exc: vfs.VfsError) -> HTTPException:
         status = 400
     if exc.code in {"conflict"}:
         status = 409
-    return HTTPException(status, str(exc))
+    detail = str(exc)
+    if exc.code == "conflict":
+        import json
+        try:
+            parsed = json.loads(detail)
+            if isinstance(parsed, dict) and parsed.get("error") == "memory_conflict":
+                detail = parsed
+        except (ValueError, TypeError):
+            pass
+    return HTTPException(status, detail)
 
 
 @router.get("/ls")
@@ -133,12 +142,15 @@ def fs_read(
     path: str,
     offset: int = 1,
     limit: int | None = None,
+    char_offset: int | None = None,
+    max_chars: int | None = None,
+    expected_hash: str | None = None,
     project_id: str | None = None,
     agent_id: str | None = None,
     session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     try:
-        return vfs.read(session, path, offset=offset, limit=limit, project_id=project_id, agent_id=agent_id)
+        return vfs.read(session, path, offset=offset, limit=limit, char_offset=char_offset, max_chars=max_chars, expected_hash=expected_hash, project_id=project_id, agent_id=agent_id)
     except vfs.VfsError as exc:
         raise _http(exc) from exc
 

@@ -29,7 +29,17 @@ def _member_bots(session: Session, conv: Conversation) -> list[Bot]:
         ids = ids or list(team.member_bot_ids or [])
     bots: list[Bot] = []
     for bid in canonical_members(ids):
-        b = colleague(session, bid, conv.user_id, conv.project_id)
+        try:
+            b = colleague(session, bid, conv.user_id, conv.project_id)
+        except HTTPException as exc:
+            if exc.status_code != 404:
+                raise
+            candidate = get_bot(session, bid)
+            if candidate and (not owns_bot(candidate, conv.user_id) or candidate.status == "active"):
+                raise
+            # Stored membership may outlive a bot or its active state. Reject
+            # ownership/scope violations, but skip deleted or paused members.
+            continue
         if b and b.status == "active":
             bots.append(b)
     if not bots and not ids and _speak_policy(session, conv) != "pipeline" and not (conv.group_rules or {}).get("pipeline_execution"):

@@ -443,8 +443,6 @@ def test_fix2_queue_status_during_resumed_approval(database, monkeypatch, kind):
         entered.set()
         await release.wait()
         return "done"
-    async def approved_tool(*args, **kwargs):
-        return "ok", {}
     async def watchdog():
         await asyncio.Event().wait()
     def delivered(chat, text):
@@ -452,12 +450,17 @@ def test_fix2_queue_status_during_resumed_approval(database, monkeypatch, kind):
             status.set()
     monkeypatch.setattr(handler, "_watchdog_loop", watchdog)
     monkeypatch.setattr(handler, "get_delivery", lambda: SimpleNamespace(text=delivered, progress=lambda *a: None))
-    monkeypatch.setattr(pa, "_execute_supervisor_tool", approved_tool)
     monkeypatch.setattr(pa, "_run_supervisor", supervisor)
     with Session(database) as s:
+        from app.bot_registry import seed_system_bots
+        seed_system_bots(s)
         conv = handler.find_or_create_conversation(s, open_id="ou", chat_id="oc", chat_type="p2p")
+        tool_message=Message(conversation_id=conv.id,role="tool",actions=[{"type":"confirm_pending","name":"agent_ps","tool_call_id":"call"}])
+        s.add(tool_message);s.commit()
         pending = Message(conversation_id=conv.id, role="assistant", actions=[
-            {"type":"confirm_required","tool":"agent_ps","args":{},"tool_call_id":"call"}])
+            {"type":"confirm_required","tool":"agent_ps","args":{},"tool_call_id":"call","toolMessageId":tool_message.id}])
+        from app.personal_agent.confirmations.contracts import prepare_confirmation
+        pending.actions=[prepare_confirmation(s,conv,action) for action in pending.actions]
         s.add(pending)
         s.commit()
         payload = dict(kind="card", chat_id="oc", open_id="ou", value=dict(

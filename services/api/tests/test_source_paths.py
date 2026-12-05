@@ -65,3 +65,18 @@ def test_existing_trusted_external_source_remains_readable(tmp_path, monkeypatch
     monkeypatch.setattr(source_paths, 'REPO_ROOT', root)
     original = tmp_path / 'trusted-upload.txt'; original.write_text('原有合法上传', encoding='utf-8')
     assert source_paths.read_source_text(original) == '原有合法上传'
+
+
+def test_docx_is_parsed_from_the_verified_single_read(tmp_path,monkeypatch):
+ import hashlib
+ from docx import Document
+ path=tmp_path/'中文 source.docx';document=Document();document.add_paragraph('同一份原文😀');document.save(path)
+ expected=hashlib.sha256(path.read_bytes()).hexdigest();opened=[];original=Path.open
+ def observe(self,*args,**kw):
+  if self==path:opened.append(1)
+  return original(self,*args,**kw)
+ monkeypatch.setattr(Path,'open',observe)
+ result=source_paths.read_source_snapshot(path.as_uri(),expected_hash=expected)
+ assert result.text=='同一份原文😀' and len(opened)==1
+ path.write_bytes(b'changed')
+ with pytest.raises(source_paths.SourceChangedError):result.snapshot.check()

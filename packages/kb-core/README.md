@@ -14,4 +14,4 @@ hits = search_knowledge("开篇 悬念", {"category": "04-webnovel", "limit": 5}
 # 或 searchKnowledge(...)
 ```
 
-重新生成索引：`node scripts/build-knowledge-index.mjs`（`--check` 仅校验）。
+重新生成索引：`node scripts/knowledge/build-knowledge-index.mjs`（`--check` 仅校验）。
