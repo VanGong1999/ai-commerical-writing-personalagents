@@ -11,7 +11,7 @@
 **作者**：VanGong · [gongfan1213@163.com](mailto:gongfan1213@163.com)  
 **License**：[Apache-2.0](./LICENSE)（见 [NOTICE](./NOTICE)）
 
-我在 [**X @huahua11022**](https://x.com/huahua11022) 分享 AI 写作工作台的开发记录、多智能体协作和改稿实践，欢迎关注。
+我在 [**X @huahua11022**](https://x.com/huahua11022) 分享 AI 前沿资讯、AI Agent 开发和 AI Infra 实践，也聊开源工具和 AI 写作实践。欢迎关注！
 
 从一句核心梗，到人物小传、分集大纲、正文与投稿包，这个项目尝试把商业写作中反复发生的工作，组织成一套作者可以指挥、检查、修改和继续推进的一句话批量生成生产流程。
 
