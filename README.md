@@ -8,6 +8,8 @@ A local multi-agent workspace for web novels, short dramas, and IP adaptations. 
 
 [Quick start](#quick-start-http-local) · [Features](#features) · [30-second demo](./docs-public/assets/video/ai-writing-workbench-tour.webm) · [Product guide (中文)](https://vangong1999.github.io/ai-commerical-writing-personalagents/docs-public/site/)
 
+Follow [**@huahua11022 on X**](https://x.com/huahua11022) for VanGong’s notes on AI writing tools, story editing, and multi-agent workflows.
+
 ![Writing workbench with six story formats and project progress](./docs-public/assets/readme-picture/主界面.png)
 
 *The interface and writing workflows currently focus on Chinese-language content. Screenshots show local development data.*
