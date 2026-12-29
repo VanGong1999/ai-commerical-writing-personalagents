@@ -28,14 +28,14 @@ export function llmCompactionEnabled() {
 
 /** 用现有 /llm/chat 做摘要；失败由 compactMessagesAsync 降级 */
 export function createLlmSummarizer(api, { projectId, agentId, runId }) {
-  return async (_middle, prompt) => {
+  return async (middle, prompt) => {
     if (prompt.user.length > 48_000) throw new Error("summary_input_exceeds_budget");
     const res = await api.chat(
       [
         { role: "system", content: prompt.system },
         { role: "user", content: prompt.user },
       ],
-      { purpose: "context_summary", temperature: 0.2, maxTokens: 4096, projectId, agentId, runId },
+      { purpose: "context_summary", temperature: 0.2, maxTokens: Math.max(768, Math.min(4096, Math.ceil(estimateTokens(middle) * 0.6))), projectId, agentId, runId },
     );
     const finish = res?.finishReason || res?.finish_reason;
     if (["length", "max_tokens", "content_filter"].includes(finish)) throw new Error(`summary_incomplete:${finish}`);
@@ -60,8 +60,15 @@ export async function maybeCompact({
   getArtifactIds,
 }) {
   const summarizer = llmCompactionEnabled() ? createLlmSummarizer(api, { projectId, agentId, runId }) : undefined;
-  const result = await compactMessagesAsync(messages, cfg, summarizer);
+  // Forced request fitting and replay must respect their explicit cut points.
+  const automatic = summarizer && cfg.triggerTokens !== 0 && !cfg.preserveFrom;
+  const policy = automatic ? {minRetiredTokens: 900, ...cfg} : cfg;
+  const result = await compactMessagesAsync(messages, policy, summarizer);
   if (!result.compacted) return { messages, event: null };
+  const bytes = items => Buffer.byteLength(JSON.stringify(providerMessages(items)));
+  const expands = (items, tokens) => automatic &&
+    (tokens >= result.estimatedBefore || bytes(items) >= bytes(messages));
+  if (expands(result.messages, result.estimatedAfter)) return { messages, event:null };
 
   state.compactions += 1;
   const decision = shouldHandoff({
@@ -70,7 +77,7 @@ export async function maybeCompact({
     cfg,
   });
 
-  if (!decision.handoff) {
+  function compacted() {
     return {
       messages: result.messages,
       event: {
@@ -83,6 +90,8 @@ export async function maybeCompact({
       },
     };
   }
+
+  if (!decision.handoff) return compacted();
 
   // Handoff / Reset：全新上下文 = system（NC）+ handoff 包
   const recentConclusions = messages
@@ -103,14 +112,16 @@ export async function maybeCompact({
     compactions: state.compactions,
   };
   const pack = buildHandoffPack(handoff);
-  state.handoffs += 1;
-  state.compactions = 0;
   const memo = result.messages.find(m => m.role === "user" && Array.isArray(m.compactionEvidence) && m.content === result.summary);
   const userContent = new Set(result.messages.filter(m => m.role === "user").map(m => m.content));
   const missing = goalParts.filter(part => !userContent.has(part));
   const providerPack = missing.length === goalParts.length ? pack
     : buildHandoffPack({...handoff, goal: missing.join("\n\n") || "见本次任务输入。"});
   const handed = result.messages.map(m => m === memo ? {...memo, content: providerPack} : m);
+  const after = estimateTokens(handed);
+  if (expands(handed, after)) return compacted();
+  state.handoffs += 1;
+  state.compactions = 0;
   return {
     messages: handed,
     event: {
@@ -119,7 +130,7 @@ export async function maybeCompact({
       method: result.method,
       fallbackReason: result.fallbackReason,
       before: result.estimatedBefore,
-      after: estimateTokens(handed),
+      after,
       handoffs: state.handoffs,
       pack,
     },

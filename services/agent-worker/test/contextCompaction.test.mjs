@@ -54,3 +54,24 @@ test('full request budget rejects mandatory tools or instructions without trunca
  await assert.rejects(()=>fitRequestContext({messages,tools:[],budget:{windowTokens:1500,outputTokens:1000,marginTokens:100},compact:async()=>({messages})}),error=>error.code==='context_budget_exceeded');
  assert.equal(user.content,'不可裁剪的原稿'.repeat(100));
 });
+
+test('automatic compaction does not replace history with a larger summary or spend a handoff',async()=>{
+  const messages=[{role:'system',content:'rules'}, {role:'user',content:'只读'},
+    {role:'assistant',content:'x'.repeat(6800)}, {role:'assistant',content:'current'}];
+  const state={compactions:0,handoffs:0};
+  const result=await maybeCompact({messages,api:{chat:async()=>({content:'膨胀'.repeat(4000)})},
+    state,cfg:{triggerTokens:1400,keepTailTokens:1,handoffAfterCompactions:1}});
+  assert.equal(result.event,null);
+  assert.equal(result.messages,messages);
+  assert.deepEqual(state,{compactions:0,handoffs:0});
+});
+
+test('a large pinned task alone cannot keep triggering paid summaries of tiny updates',async()=>{
+  let calls=0;
+  const messages=[{role:'system',content:'rules'}, {role:'user',content:'完整约束'.repeat(3000)},
+    {role:'assistant',content:'已查项目'}, {role:'assistant',content:'current'}];
+  const result=await maybeCompact({messages,api:{chat:async()=>{calls++;return {content:'summary'.repeat(9)};}},
+    state:{compactions:0,handoffs:0},cfg:{triggerTokens:1400,keepTailTokens:1}});
+  assert.equal(calls,0);
+  assert.equal(result.messages,messages);
+});

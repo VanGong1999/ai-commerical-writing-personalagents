@@ -20,6 +20,8 @@ export type CompactionConfig = {
   triggerTokens?: number;
   /** 保留尾部最近估算 tokens（默认 ~2k） */
   keepTailTokens?: number;
+  /** Ignore small retired prefixes when a pinned prompt dominates the trigger. */
+  minRetiredTokens?: number;
   /** Exact suffix boundary supplied only for a reconstructed provider history. */
   preserveFrom?: ChatMessage;
   /** Internal caller proof: keep bounded exact tool packets during micro compaction. */
@@ -864,6 +866,10 @@ export async function compactMessagesAsync(
   }
   const settled = compactSettledReads(plan, messages, cfg);
   if (settled) return settled;
+  if (cfg.minRetiredTokens && estimateTokens(plan.middle) < cfg.minRetiredTokens) {
+    return {messages, compacted:false, method:"none", estimatedBefore:plan.estimatedBefore,
+      estimatedAfter:plan.estimatedBefore};
+  }
   if (summarizeLlm && plan.middle.length) {
     try {
       const text = (await summarizeLlm(plan.middle, buildCompactionPrompt(plan.middle))).trim();
