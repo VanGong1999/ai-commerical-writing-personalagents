@@ -279,7 +279,7 @@ export async function syncGraphsAfterBody({
   return { episodeGraph: epGraph, storyGraph: merged, gate, ledger };
 }
 
-export async function bibleGraphSlice(projectId, currentEp) {
+export async function bibleGraphSlice(projectId, currentEp, {skipPreviousJournal = false} = {}) {
   const [{ graph }, ledger, world] = await Promise.all([
     loadStoryGraphArtifact(projectId),
     loadForeshadowLedger(projectId),
@@ -291,7 +291,7 @@ export async function bibleGraphSlice(projectId, currentEp) {
     .slice(0, 12);
 
   const recentJournals = [];
-  for (let i = Math.max(1, currentEp - 3); i < currentEp; i++) {
+  for (let i = Math.max(1, currentEp - 3); i < currentEp - Number(skipPreviousJournal); i++) {
     const pad = String(i).padStart(3, "0");
     const j = await api
       .getMemoryFile(`/memories/projects/${projectId}/journal/ch-${pad}.md`)

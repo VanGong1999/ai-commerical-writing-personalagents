@@ -255,8 +255,12 @@ export const api = {
       `/runs/${encodeURIComponent(runId)}/security-ask/${encodeURIComponent(askId)}/respond?approve=${approve ? "true" : "false"}&reason=${encodeURIComponent(reason)}`,
       { method: "POST" },
     ),
-  listArtifacts: (projectId, type) =>
-    req(`/projects/${projectId}/artifacts${type ? `?type=${encodeURIComponent(type)}` : ""}`),
+  listArtifacts: (projectId, type, {chapterNo} = {}) => {
+    const query = new URLSearchParams();
+    if (type) query.set("type", type);
+    if (chapterNo != null) query.set("chapter_no", chapterNo);
+    return req(`/projects/${projectId}/artifacts${query.size ? "?" + query : ""}`);
+  },
   listRunArtifactMetadata: (runId,{controlRunId,parentRunId,signal}={}) => {
     const query=controlRunId&&controlRunId!==runId ? `?child_run_id=${encodeURIComponent(runId)}&parent_run_id=${encodeURIComponent(parentRunId || '')}` : '';
     return req(`/runs/${encodeURIComponent(controlRunId || runId)}/artifact-metadata${query}`,{signal});

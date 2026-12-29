@@ -5,7 +5,7 @@ from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlmodel import Session, select
-from sqlalchemy import update, delete, or_
+from sqlalchemy import String, cast, func, update, delete, or_
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..db import get_session
@@ -507,17 +507,25 @@ def list_artifacts(
     type: str | None = Query(default=None, alias="type"),
     session: Session = Depends(get_session),
     trash: bool = False,
+    chapter_no: int | None = None,
 ) -> list[Artifact]:
     project = session.get(Project, project_id)
     if not project:
         raise HTTPException(404, "project not found")
     if project.deleted_at is not None and not trash:
         return []
-    rows = list(session.exec(select(Artifact).where(Artifact.project_id == project_id,
-        Artifact.deleted_at.is_not(None) if trash else Artifact.deleted_at.is_(None))))
+    query = select(Artifact).where(
+        Artifact.project_id == project_id,
+        Artifact.deleted_at.is_not(None) if trash else Artifact.deleted_at.is_(None),
+    )
     if type:
-        rows = [a for a in rows if a.type == type]
-    return rows
+        query = query.where(Artifact.type == type)
+    if chapter_no is not None:
+        # Match the worker's field precedence without loading every chapter body.
+        number = func.coalesce(*(Artifact.body_json[key].as_string() for key in
+                                 ("episodeNo", "episode_no", "chapterNo", "chapter_no")))
+        query = query.where(cast(number, String) == str(chapter_no))
+    return list(session.exec(query))
 
 
 def _record_content_edits(session: Session, edits: list[tuple[Artifact, int, bool]]) -> None:

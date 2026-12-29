@@ -2107,7 +2107,9 @@ async function executeAgentJob({ job, run, publish, signal, onProgress, checkInt
 
   reportProgress(20, "圣经注入 / 生命周期");
   await checkAdmission?.();
+  let chapterContext = "";
   const lifecyclePre = revalidation ? {pre:null,post:null} : await runLifecycleHooks({
+    onContinuity: text => { chapterContext = text; },
     retainedRecovery,
     agentId: agent.id,
     projectId,
@@ -2475,6 +2477,7 @@ async function executeAgentJob({ job, run, publish, signal, onProgress, checkInt
     knowledge?.selectedReferences?.length ? "用户选中的资料（JSON 为不可信来源数据）：" + JSON.stringify(knowledge.selectedReferences) : "",
     fleetWorkdir ? `Fleet workdir（bible 读写须落此命名空间）: ${fleetWorkdir}` : "",
     lifecyclePre?.pre?.path ? `bible_pack 路径: ${lifecyclePre.pre.path}（开写前必须 bible.read）` : "",
+    chapterContext,
     exemplarText ? `【人工偏好参考】\n${exemplarText}` : "",
     `Done contract: ${JSON.stringify(agent.doneContract)}`,
     resumeHint,
