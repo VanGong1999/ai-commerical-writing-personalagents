@@ -654,3 +654,46 @@ async def test_direct_taskgroup_dispatch_honors_explicit_fleet_request(dependent
             assert len(jobs)==1
             assert detail['state']['mode']=='union'
             assert detail['state']['reports'][0]['task']=='拟标题'
+
+
+def test_member_callbacks_require_consistent_identities_and_monotone_state():
+    fleet = _ordered_three()
+    path = f"/api/v1/agents/fleet/{fleet['fleetId']}/member"
+    for extra in ({"name": "1"}, {"jobId": fleet["jobs"][1]["jobId"]},
+                  {"runId": fleet["jobs"][1]["runId"]}):
+        assert client.patch(path, json={"status":"done", "index":0, **extra}).status_code == 409
+    current = client.patch(path, json={"index":0,"status":"running"}).json()
+    late = client.patch(path, json={"index":0,"status":"pending"}).json()
+    assert late == current
+    assert late["enqueuedIndexes"] == [0]
+
+
+@pytest.mark.parametrize("accept", [True, False])
+def test_merge_is_once_only_despite_cache_rollback(accept):
+    fleet = _ordered_three()
+    path = f"/api/v1/agents/fleet/{fleet['fleetId']}"
+    for index in range(3):
+        latest = client.patch(path+"/member", json={"status":"done", "index":index}).json()
+    assert latest["awaitingHumanMerge"]
+    first = client.post(path+"/confirm-merge", json={"accept": accept,"note":"first"}).json()
+    put_fleet_state(fleet["fleetId"], latest)
+    duplicate = client.post(path+"/confirm-merge", json={"accept": accept,"note":"duplicate"})
+    assert duplicate.json() == first
+    assert client.post(path+"/confirm-merge", json={"accept":not accept}).status_code == 409
+    queue._memory_fleet.pop(fleet["fleetId"], None)
+    assert client.get(path).json() == first
+    with Session(engine) as session:
+        assert len(session.exec(select(Artifact).where(Artifact.title == "fleet-merge-"+fleet["fleetId"])).all()) == int(accept)
+
+
+def test_parallel_failure_preserves_sibling_but_does_not_merge():
+    fleet = client.post('/api/v1/agents/fleet', json={
+        "projectId":_project_id(), "mode":"union","mergePolicy":"human",
+        "members":[{"name":str(i),"task":"写标题","agentId":"topic.logline_title"} for i in range(2)]
+    }).json()
+    path = f"/api/v1/agents/fleet/{fleet['fleetId']}"
+    client.patch(path+"/member",json={"index":0,"status":"failed"})
+    final = client.patch(path+"/member",json={"index":1,"status":"done"}).json()
+    assert [r["status"] for r in final["reports"]] == ["failed","done"]
+    assert not final.get("awaitingHumanMerge")
+    assert client.post(path+"/confirm-merge",json={"accept":True}).status_code == 400

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 import re
 import uuid
 import threading
@@ -18,6 +19,7 @@ from ..knowledge_colleague import catalog as role_catalog, resolve_agent
 from ..db import get_session
 from ..project_lifecycle import guard_project_write, guard_artifact_write
 from ..llm_service import resolve_default_model
+from ..fleet_receipts import existing_merge_decision, member_for_receipt
 from ..models import AgentRun, Artifact, Job, Project, new_id, utcnow
 from ..queue import enqueue_job, get_fleet_state, put_fleet_state, publish_job_event
 from ..settings import get_settings
@@ -920,19 +922,19 @@ def _fleet_snapshot(artifact: Artifact, fleet_id: str) -> dict[str, Any] | None:
 
 
 def _load_fleet_state(session: Session, fleet_id: str) -> dict[str, Any]:
+    # The cache can predate an acknowledged transaction. Use it as a lookup
+    # hint only. Legacy entries with no backing artifact still use their cache.
     cached = get_fleet_state(fleet_id)
-    if cached:
-        return cached
-
-    rows = session.exec(
-        select(Artifact)
-        .join(Project, Project.id == Artifact.project_id)
-        .where(Artifact.title == f"fleet-{fleet_id}", Project.user_id == get_settings().demo_user_id)
-    )
+    if cached and not cached.get("artifactId"):
+        return deepcopy(cached)
+    identity = Artifact.id == cached["artifactId"] if cached else Artifact.title == f"fleet-{fleet_id}"
+    rows = session.exec(select(Artifact).join(Project, Project.id == Artifact.project_id)
+        .where(identity, Project.user_id == get_settings().demo_user_id)
+        .execution_options(populate_existing=True))
     snapshots = [state for artifact in rows if (state := _fleet_snapshot(artifact, fleet_id))]
     if len(snapshots) != 1:
         raise HTTPException(404, "fleet not found")
-    return snapshots[0]
+    return deepcopy(snapshots[0])
 
 
 _FLEET_FAILURE_LABELS = {"failed": "任务失败", "dead": "任务异常终止", "cancelled": "任务已取消"}
@@ -1003,9 +1005,9 @@ def _write_merged_artifact(session: Session, fleet_id: str, state: dict[str, Any
         },
         status="accepted",
     )
+    # Commit the output and its owning decision in _sync_fleet_artifact.
     session.add(art)
-    session.commit()
-    session.refresh(art)
+    session.flush()
     state["mergedArtifactId"] = art.id
     return state
 
@@ -1327,7 +1329,7 @@ def list_fleets(
         snapshot = _fleet_snapshot(a, plan_id)
         if snapshot is None:
             continue
-        live = _project_fleet_status(session, get_fleet_state(plan_id) or snapshot)
+        live = _project_fleet_status(session, snapshot)
         fleets.append(
             {
                 "planId": plan_id,
@@ -1360,25 +1362,11 @@ def patch_fleet_member(
     """Worker 回写成员状态；ordered 链式入队；synthesis 可自动汇总。"""
     with _fleet_state_lock(fleet_id):
         state = _load_fleet_state(session, fleet_id)
+        prior_synthesis = state.get("synthesisJobId")
         reports: list[dict[str, Any]] = list(state.get("reports") or [])
-        target = None
-        if body.index is not None:
-            for r in reports:
-                if int(r.get("index", -1)) == body.index:
-                    target = r
-                    break
-        if target is None and body.name:
-            for r in reports:
-                if r.get("name") == body.name:
-                    target = r
-                    break
-        if target is None and body.runId:
-            for r in reports:
-                if r.get("runId") == body.runId:
-                    target = r
-                    break
-        if target is None:
-            raise HTTPException(400, "member not found in fleet")
+        target = member_for_receipt(reports, body)
+        if target.get("status") == "running" and body.status == "pending":
+            return state
 
         # 终态回调幂等，迟到的 running 或相互矛盾的结果不能覆盖终态。
         if target.get('status') in {'done', 'failed'}:
@@ -1397,10 +1385,6 @@ def patch_fleet_member(
         target["status"] = body.status
         if body.summary is not None:
             target["summary"] = body.summary
-        if body.runId:
-            target["runId"] = body.runId
-        if body.jobId:
-            target["jobId"] = body.jobId
 
         state["reports"] = reports
 
@@ -1469,9 +1453,7 @@ def patch_fleet_member(
             )
             session.add(run)
             session.add(job)
-            session.commit()
-            session.refresh(job)
-            enqueue_job(job.id, {"type": job.type, "payload": job.payload, "runId": run.id})
+            session.flush()
             state["synthesisJobId"] = job.id
             state["mergeMarkdown"] = merged["markdown"]
             state = _write_merged_artifact(session, fleet_id, state)
@@ -1484,6 +1466,8 @@ def patch_fleet_member(
                 state = _write_merged_artifact(session, fleet_id, state)
 
         _sync_fleet_artifact(session, state)
+        if not prior_synthesis and state.get("synthesisJobId"):
+            enqueue_job(job.id, {"type": job.type, "payload": job.payload, "runId": run.id})
         put_fleet_state(fleet_id, state)
         return state
 
@@ -1502,8 +1486,9 @@ def confirm_fleet_merge(
     """human mergePolicy：人工确认后落盘合并摘要；accept=false 标记拒绝。"""
     with _fleet_state_lock(fleet_id):
         state = _load_fleet_state(session, fleet_id)
-        if not state.get("awaitingHumanMerge") and not state.get("mergeMarkdown"):
-            raise HTTPException(400, "fleet is not awaiting human merge")
+        prior_synthesis = state.get("synthesisJobId")
+        if existing_merge_decision(state, body.accept):
+            return state
 
         state["awaitingHumanMerge"] = False
         state["humanMerge"] = {
@@ -1546,9 +1531,7 @@ def confirm_fleet_merge(
                 )
                 session.add(run)
                 session.add(job)
-                session.commit()
-                session.refresh(job)
-                enqueue_job(job.id, {"type": job.type, "payload": job.payload, "runId": run.id})
+                session.flush()
                 state["synthesisJobId"] = job.id
                 state["mergeMarkdown"] = merged["markdown"]
             state = _write_merged_artifact(session, fleet_id, state)
@@ -1556,5 +1539,7 @@ def confirm_fleet_merge(
             state["mergeRejected"] = True
 
         _sync_fleet_artifact(session, state)
+        if not prior_synthesis and state.get("synthesisJobId"):
+            enqueue_job(job.id, {"type": job.type, "payload": job.payload, "runId": run.id})
         put_fleet_state(fleet_id, state)
         return state
