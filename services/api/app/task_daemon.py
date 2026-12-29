@@ -726,12 +726,13 @@ def tick(session: Session, *, group_id: str | None = None) -> dict[str, Any]:
             if run.status != "pending_deps":
                 continue
             if not _deps_satisfied(session, run):
-                if (group.plan_json or {}).get("dispatcherRunId") and any(
-                    (dep := session.get(AgentRun, dep_id)) and dep.status in {"dead","failed","cancelled"}
+                if any(
+                    (dep := session.get(AgentRun, dep_id)) is None or dep.status in {"dead","failed","cancelled"}
                     for dep_id in run.depends_on_run_ids
                 ):
                     run.status = "cancelled"
-                    run.progress_stage = _BATCH_DEPENDENCY_CANCELLED
+                    run.progress_stage = (_BATCH_DEPENDENCY_CANCELLED if (group.plan_json or {}).get("dispatcherRunId")
+                                          else "前置任务未成功，已停止此分支")
                     run.finished_at = utcnow()
                     session.add(run)
                     session.commit()
@@ -782,19 +783,18 @@ def tick(session: Session, *, group_id: str | None = None) -> dict[str, Any]:
                 session.commit()
                 break
 
-            if (group.plan_json or {}).get("dispatcherRunId"):
-                # An explicit group wake and the periodic scheduler may see the same ready run.
-                # Keep the claim and the first Job in one transaction.
-                claimed = session.execute(update(AgentRun).where(
-                    AgentRun.id == run.id, AgentRun.status == "pending_deps", AgentRun.task_group_id == group.id,
-                    select(AsyncTaskGroup.id).where(
-                        AsyncTaskGroup.id == group.id, AsyncTaskGroup.status.in_(("running", "waiting_approval")),
-                        AsyncTaskGroup.approval_mode == group.approval_mode,
-                    ).exists(),
-                ).values(status="queued").execution_options(synchronize_session=False))
-                if claimed.rowcount != 1:
-                    session.rollback()
-                    continue
+            # An explicit group wake and the periodic scheduler may see the same ready run.
+            # Keep the claim and the first Job in one transaction.
+            claimed = session.execute(update(AgentRun).where(
+                AgentRun.id == run.id, AgentRun.status == "pending_deps", AgentRun.task_group_id == group.id,
+                select(AsyncTaskGroup.id).where(
+                    AsyncTaskGroup.id == group.id, AsyncTaskGroup.status.in_(("running", "waiting_approval")),
+                    AsyncTaskGroup.approval_mode == group.approval_mode,
+                ).exists(),
+            ).values(status="queued").execution_options(synchronize_session=False))
+            if claimed.rowcount != 1:
+                session.rollback()
+                continue
             if not _batch_release_valid(session, group, run):
                 run.status = "failed"
                 run.progress_stage = _BATCH_RELEASE_FAILED
@@ -863,7 +863,13 @@ def create_task_group(
     plan_extra（可选 dict）在建组时合并进 plan_json，用于写入组级标记（如 pipeline=autopilot），
     使首次 tick 入队时 _is_autopilot_run 即可通过组标记识别补全 run。
     """
-    mode = approval_mode if approval_mode in {"auto_pilot", "checkpoint_gate"} else "auto_pilot"
+    from .task_graph import resolve_dependencies
+    from .thread_router import project_thread_key, upsert_subscription
+
+    if approval_mode not in {"auto_pilot", "checkpoint_gate"}:
+        raise HTTPException(422, "审批模式无效")
+    mode = approval_mode
+    run_ids, dependencies = resolve_dependencies(session, tasks, user_id)
     from . import llm_governor
 
     from .agent_colleagues import load_catalog_by_id
@@ -892,16 +898,12 @@ def create_task_group(
         plan_json={"tasks": tasks, **(plan_extra or {})},
     )
     session.add(group)
-    session.commit()
-    session.refresh(group)
-
     created_runs: list[AgentRun] = []
-    index_to_run: dict[int, str] = {}
 
     for i, raw in enumerate(tasks):
         project_id = raw.get("project_id") or raw.get("projectId")
         new_title = raw.get("new_project_title") or raw.get("newProjectTitle")
-        fmt = raw.get("format") or "manju"
+        fmt = session.get(Project, project_id).format if project_id else raw.get("format") or "manju"
         if not project_id and new_title:
             project = Project(
                 title=str(new_title),
@@ -910,31 +912,16 @@ def create_task_group(
                 stage="S0_SETUP",
             )
             session.add(project)
-            session.commit()
-            session.refresh(project)
             project_id = project.id
-        if not project_id:
-            # 回退：无项目则跳过该项
-            continue
 
         agent_id = str(raw.get("agent_id") or raw.get("agentId") or "orch.writing")
         instruction = str(raw.get("instruction") or raw.get("task") or goal or "")
         label = str(raw.get("label") or agent_id)
-        chapter_index = raw.get("chapter_index") or raw.get("chapterIndex")
+        chapter_index = raw.get("chapter_index", raw.get("chapterIndex"))
         checkpoint = bool(raw.get("checkpoint") or raw.get("is_checkpoint") or False)
         # 正文默认视为检查点候选
         if not checkpoint and _is_prose_agent(agent_id) and mode == "checkpoint_gate":
             checkpoint = True
-
-        deps_raw = raw.get("depends_on") or raw.get("dependsOn") or []
-        depends: list[str] = []
-        for d in deps_raw:
-            if isinstance(d, int) and d in index_to_run:
-                depends.append(index_to_run[d])
-            elif isinstance(d, str) and d.isdigit() and int(d) in index_to_run:
-                depends.append(index_to_run[int(d)])
-            elif isinstance(d, str) and d:
-                depends.append(d)
 
         input_json: dict[str, Any] = {
             "assistantPrompt": instruction,
@@ -946,7 +933,7 @@ def create_task_group(
             input_json["chapterIndex"] = chapter_index
         extra = raw.get("input_extra") or raw.get("inputExtra") or {}
         if isinstance(extra, dict) and extra:
-            input_json = {**input_json, **extra}
+            input_json = {**input_json, **extra, "taskGroupId": group.id, "format": fmt}
 
         run = AgentRun(
             project_id=str(project_id),
@@ -956,7 +943,8 @@ def create_task_group(
             input_json=input_json,
             model=resolve_default_model(),
             task_group_id=group.id,
-            depends_on_run_ids=depends,
+            id=run_ids[i],
+            depends_on_run_ids=dependencies[i],
             approval_state="none",
             progress_pct=0,
             progress_stage="等待依赖",
@@ -964,30 +952,16 @@ def create_task_group(
             label=label,
         )
         session.add(run)
-        session.commit()
-        session.refresh(run)
-        index_to_run[i] = run.id
         created_runs.append(run)
-
-        # Thread 订阅
         if conversation_id:
-            try:
-                from .thread_router import project_thread_key, upsert_subscription
+            upsert_subscription(
+                session, thread_key=project_thread_key(str(project_id)),
+                conversation_id=conversation_id, run_id=run.id, agent_id=agent_id,
+                project_id=str(project_id), mode="wake", commit=False,
+            )
 
-                upsert_subscription(
-                    session,
-                    thread_key=project_thread_key(str(project_id)),
-                    conversation_id=conversation_id,
-                    run_id=run.id,
-                    agent_id=agent_id,
-                    project_id=str(project_id),
-                    mode="wake",
-                )
-            except Exception:  # noqa: BLE001
-                pass
-
-    # 无依赖的任务立即尝试解锁
-    tick(session)
+    session.commit()
+    tick(session, group_id=group.id)
     refresh_group_status(session, group)
 
     publish_task_event(
@@ -1046,7 +1020,7 @@ def set_group_approval_mode(
     session.add(group)
     session.commit()
     session.refresh(group)
-    tick(session)
+    tick(session, group_id=group.id)
     publish_task_event(
         {
             "type": "group_mode_changed",
@@ -1092,7 +1066,7 @@ def approve_run(
         group = session.get(AsyncTaskGroup, run.task_group_id)
         if group:
             refresh_group_status(session, group)
-    tick(session)
+            tick(session, group_id=group.id)
     publish_task_event(
         {
             "type": "run_approval",

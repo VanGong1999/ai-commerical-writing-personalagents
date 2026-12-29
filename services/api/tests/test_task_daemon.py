@@ -176,3 +176,50 @@ def test_agents_overview() -> None:
     assert body.get("stats", {}).get("domainAgents", 0) > 0
     assert "workflows" in body
     assert "toolsCatalog" in body
+
+
+def _plan(session, tasks, mode="auto_pilot"):
+    return daemon.create_task_group(
+        session, user_id=DEMO_USER, conversation_id=None, title="编排验收",
+        goal="校验协作", kind="multi_agent", approval_mode=mode, max_concurrency=2,
+        tasks=[{"new_project_title": "协作测试", "agent_id": "topic.core_hook_batch", **t}
+               for t in tasks],
+    )
+
+
+def test_invalid_plan_never_persists_partial_work():
+    import pytest
+    from fastapi import HTTPException
+
+    with _session() as session:
+        before = set(session.exec(select(AsyncTaskGroup.id)))
+        projects = set(session.exec(select(Project.id)))
+        for bad in (
+            [{"depends_on": [1]}, {"depends_on": [0]}], [{"dependsOn": ["0"]}],
+            [{"depends_on": [7]}], [{"depends_on": ["missing-run"]}],
+            [{"depends_on": "0"}], [{"depends_on": [False]}],
+            [{}, {"new_project_title": ""}], [],
+        ):
+            with pytest.raises(HTTPException):
+                _plan(session, bad)
+        with pytest.raises(HTTPException):
+            _plan(session, [{}], "checkpoint_typo")
+        assert before == set(session.exec(select(AsyncTaskGroup.id)))
+        assert projects == set(session.exec(select(Project.id)))
+
+
+def test_forward_dependency_and_failed_branch_do_not_block_siblings(monkeypatch):
+    from app import llm_governor
+    monkeypatch.setattr(llm_governor, "slots_available", lambda **kw: True)
+    with _session() as session:
+        group = _plan(session, [{"depends_on": [1, "1"]}, {}, {}])
+        child, parent, sibling = [session.get(AgentRun, rid) for rid in group["run_ids"]]
+        assert child.depends_on_run_ids == [parent.id]
+        assert child.status == "pending_deps"
+        assert parent.status == sibling.status == "queued"
+        parent.status = "failed"
+        sibling.status = "succeeded"
+        session.commit()
+        daemon.tick(session, group_id=group["task_group_id"])
+        assert child.status == "cancelled"
+        assert session.get(AsyncTaskGroup, group["task_group_id"]).status == "partial_failed"

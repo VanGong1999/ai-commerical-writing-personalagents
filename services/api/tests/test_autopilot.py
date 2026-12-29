@@ -628,7 +628,10 @@ def test_step_mode_waits_approval_and_reject_blocks_next(project_id: str) -> Non
         assert run1 is not None and run2 is not None
         assert run1.status == "cancelled"
         assert run1.approval_state == "rejected"
-        assert run2.status == "pending_deps"
+        # 驳回是终态。下游不得入队，也不能让整组永久等待。
+        assert run2.status == "cancelled"
+        assert daemon._find_job_for_run(session, run2.id) is None
+        assert session.get(AsyncTaskGroup, run2.task_group_id).status == "cancelled"
 
 
 def test_auto_mode_first_step_body_gets_upstream() -> None:

@@ -68,8 +68,18 @@ def project_list_query(message: str) -> dict[str, Any] | None:
     return None
 
 
+_REMINDER_REQUEST = re.compile(
+    r"^\s*(?:(?:请|麻烦|帮我|给我|你)[，, ]*)*"
+    r"(?:提醒我|(?:暂停|恢复|取消|删除|查看|列出|有哪些|我有哪些|修改|设置|新增).{0,20}(?:提醒|闹钟|定时|跟进)"
+    r"|(?:每[日天周月年隔个]|明[天早晚]|今[天晚]|后天|下周|周[一二三四五六日天]|[零半一二两三四五六七八九十百0-9])"
+    r"[^“‘「\n]{0,28}(?:提醒|告诉我|汇报|通知|跟进|检查|巡检|发送|总结|生成|执行)"
+    r"|(?:remind me|(?:list|pause|resume|cancel) (?:my )?reminders?)\b)",
+    re.IGNORECASE,
+)
+
+
 def is_meta_control_message(message: str) -> bool:
-    return bool(_META_CONTROL_RE.search(message or ""))
+    return bool(_META_CONTROL_RE.search(message or "") or _REMINDER_REQUEST.match(message or ""))
 
 
 def project_thread_key(project_id: str) -> str:

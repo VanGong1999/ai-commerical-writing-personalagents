@@ -69,6 +69,8 @@ def _has_active_autopilot(session: Session, project_id: str) -> bool:
 def _tasks_from_steps(project_id: str, mode: str, steps: list[AutopilotStepIn]) -> list[dict[str, Any]]:
     id_to_index: dict[str, int] = {}
     for i, step in enumerate(steps):
+        if not step.id.strip() or step.id in id_to_index:
+            raise HTTPException(422, "补全步骤 ID 不能为空或重复")
         id_to_index[step.id] = i
 
     tasks: list[dict[str, Any]] = []
@@ -77,7 +79,7 @@ def _tasks_from_steps(project_id: str, mode: str, steps: list[AutopilotStepIn]) 
         for dep in step.depends_on or []:
             if dep in id_to_index:
                 depends_on.append(id_to_index[dep])
-            elif dep.isdigit() and int(dep) in id_to_index:
+            elif dep.isascii() and dep.isdecimal() and len(dep) < 16:
                 depends_on.append(int(dep))
             elif dep:
                 # 非本地 id：按已建 run_id 透传（create_task_group 会原样保留）

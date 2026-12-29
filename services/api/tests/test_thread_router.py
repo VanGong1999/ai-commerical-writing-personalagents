@@ -120,3 +120,12 @@ def test_job_done_observe_vs_wake():
         )
         r2 = route_job_done(session, conversation_id=conv.id, run=run2, status="failed")
         assert r2["action"] == "wake_chief"
+
+
+def test_reminders_escape_worker_without_stealing_dialogue():
+    from app.thread_router import is_meta_control_message
+    for message in ("每天早上八点提醒我检查稿件", "十分钟后告诉我进度", "请暂停我的提醒",
+                    "有哪些提醒？", "帮我每周一汇报写作进度", "remind me in 20 minutes"):
+        assert is_meta_control_message(message), message
+    for message in ("把台词改成“每天早上八点提醒我”", "写他十分钟后的表情", "每天早上他都醒得很早"):
+        assert not is_meta_control_message(message), message
