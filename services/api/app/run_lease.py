@@ -48,9 +48,31 @@ def lifecycle_state(run: AgentRun) -> str:
     }.get(run.status, run.status)
 
 
-def _clear_lease(run: AgentRun) -> None:
-    run.lease_owner = None
-    run.lease_until = None
+def _update_owned_lease(
+    session: Session, run_id: str, owner: str, lease_version: int, **changes: Any,
+) -> AgentRun | None:
+    # Fence the write itself. Refresh the identity map from the locked row before
+    # merging the checkpoint or settling jobs in the same transaction.
+    statement = (
+        update(AgentRun).where(
+            AgentRun.id == run_id,
+            AgentRun.lease_owner == owner,
+            AgentRun.lease_version == lease_version,
+            AgentRun.status.notin_(_TERMINAL),
+        ).values(**changes).returning(AgentRun)
+        .execution_options(populate_existing=True, synchronize_session=False)
+    )
+    return session.execute(statement).scalar_one_or_none()
+
+
+def _lease_rejection(session: Session, run_id: str) -> dict[str, Any]:
+    session.rollback()
+    run = session.get(AgentRun, run_id)
+    if not run:
+        return {"ok": False, "reason": "not_found"}
+    if run.status in _TERMINAL:
+        return {"ok": False, "reason": "terminal", "status": run.status}
+    return {"ok": False, "reason": "lease_lost"}
 
 
 def _settle_run_jobs(
@@ -168,15 +190,12 @@ def heartbeat(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     now = now or utcnow()
-    run = session.get(AgentRun, run_id)
-    if not run:
-        return {"ok": False, "reason": "not_found"}
-    if run.status in _TERMINAL:
-        return {"ok": False, "reason": "terminal", "status": run.status}
-    if run.lease_owner != owner or int(run.lease_version or 0) != int(lease_version):
-        return {"ok": False, "reason": "lease_lost"}
-    run.lease_until = now + timedelta(seconds=max(10, int(ttl_s)))
-    run.heartbeat_at = now
+    run = _update_owned_lease(
+        session, run_id, owner, lease_version,
+        lease_until=now + timedelta(seconds=max(10, int(ttl_s))), heartbeat_at=now,
+    )
+    if run is None:
+        return _lease_rejection(session, run_id)
     if checkpoint:
         run.exec_checkpoint = _trim_checkpoint(run.exec_checkpoint or {}, checkpoint)
         pct = checkpoint.get("progressPct")
@@ -201,14 +220,11 @@ def release(
     checkpoint: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """worker 主动释放租约。state=paused → 进入 paused（保留 checkpoint，可 resume）。"""
-    run = session.get(AgentRun, run_id)
-    if not run:
-        return {"ok": False, "reason": "not_found"}
-    if run.lease_owner != owner or int(run.lease_version or 0) != int(lease_version):
-        return {"ok": False, "reason": "lease_lost"}
+    run = _update_owned_lease(session, run_id, owner, lease_version, lease_owner=None, lease_until=None)
+    if run is None:
+        return _lease_rejection(session, run_id)
     if checkpoint:
         run.exec_checkpoint = _trim_checkpoint(run.exec_checkpoint or {}, checkpoint)
-    _clear_lease(run)
     if state == "paused" and run.status not in _TERMINAL:
         run.status = "paused"
         run.control_signal = None

@@ -162,3 +162,65 @@ test("控制面步骤可转 session 事件并生成续跑摘要", () => {
   assert.match(note, /失败/);
   assert.match(note, /控制面步骤摘要/);
 });
+
+test("a stalled heartbeat cannot block a fresh admission or shutdown", async t => {
+  const {api} = await import("../src/apiClient.js");
+  const sent = [];
+  let aborted = false;
+  t.mock.method(globalThis, "fetch", async (_url, {signal, body}) => {
+    sent.push(JSON.parse(body).checkpoint.turn);
+    if (sent.length === 1) {
+      return new Promise((resolve, reject) => {
+        const fallback = setTimeout(() => resolve(Response.json({ok:true, action:"continue"})), 300);
+        signal?.addEventListener("abort", () => {
+          aborted = true;
+          clearTimeout(fallback);
+          reject(signal.reason);
+        });
+      });
+    }
+    return Response.json({ok:true, action:"continue"});
+  });
+  let turn = 1;
+  const keeper = startLeaseKeeper({api, runId:"r", owner:"w", leaseVersion:1, timeoutMs:30,
+    abort:assert.fail, getCheckpoint:()=>({turn})});
+  try {
+    const first = keeper.beat();
+    await Promise.resolve();
+    turn++;
+    const fresh = keeper.beat(true);
+    assert.deepEqual(await Promise.all([first, fresh]), ["lease_unverified","continue"]);
+    assert.equal(aborted, true);
+    assert.deepEqual(sent,[1,2]);
+  } finally {
+    await keeper.stop();
+  }
+});
+
+test("persistent heartbeat outage aborts in-flight work only after the last renewal expires", async t => {
+  t.mock.timers.enable({apis:["setTimeout","setInterval"]});
+  const reasons = [];
+  let online = true;
+  const keeper = startLeaseKeeper({
+    api:{heartbeatRun:async () => {
+      if (!online) throw new Error("connection reset");
+      return {ok:true,action:"continue"};
+    }},
+    runId:"r", owner:"a", leaseVersion:2, ttlS:10, intervalMs:60000,
+    abort:error=>reasons.push(error.message),
+  });
+  try {
+    t.mock.timers.tick(8000);
+    assert.equal(await keeper.beat(), "continue");
+    online = false;
+    t.mock.timers.tick(4000);
+    assert.equal(await keeper.beat(), "lease_unverified");
+    assert.deepEqual(reasons, []);
+    t.mock.timers.tick(6001);
+    assert.deepEqual(reasons, ["lease_unverified"]);
+    online = true;
+    assert.equal(await keeper.beat(), "lease_unverified");
+  } finally {
+    await keeper.stop();
+  }
+});

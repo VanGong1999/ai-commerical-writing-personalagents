@@ -309,3 +309,27 @@ def test_metrics_and_attention_flags():
         assert m["total"] >= 1 and m["leaseExpiring"] >= 1
     r = client.get("/api/v1/tasks/metrics")
     assert r.status_code == 200 and "byState" in r.json()
+
+
+@pytest.mark.parametrize("operation", ["heartbeat", "pause"])
+def test_cached_worker_cannot_replace_successor_checkpoint_or_release_lease(operation):
+    with Session(engine) as control, Session(engine) as worker:
+        run = _mk_run(control)
+        first = lease.acquire(control, run.id, "first")
+        cached = worker.get(AgentRun, run.id)
+        assert cached.lease_owner == "first"
+        later = utcnow() + timedelta(minutes=3)
+        second = lease.acquire(control, run.id, "second", now=later)
+        assert lease.heartbeat(control, run.id, "second", second["leaseVersion"],
+                               checkpoint={"turn": 82}, now=later)["ok"]
+        args = (worker, run.id, "first", first["leaseVersion"])
+        if operation == "heartbeat":
+            result = lease.heartbeat(*args, checkpoint={"turn": 1})
+        else:
+            result = lease.release(*args, state="paused", checkpoint={"turn": 1})
+        assert result == {"ok": False, "reason": "lease_lost"}
+        control.refresh(run)
+        assert run.lease_owner == "second"
+        assert run.exec_checkpoint["turn"] == 82
+        assert run.status == "running"
+        assert control.exec(select(Job).where(Job.result_ref == run.id)).one().status != "paused"

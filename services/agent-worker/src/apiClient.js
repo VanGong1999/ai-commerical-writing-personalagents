@@ -511,8 +511,8 @@ export const api = {
   // —— Agent Instance 租约（控制平面）——
   acquireLease: (runId, body) =>
     req(`/tasks/runs/${runId}/lease`, { method: "POST", body: JSON.stringify(body) }),
-  heartbeatRun: (runId, body) =>
-    req(`/tasks/runs/${runId}/heartbeat`, { method: "PATCH", body: JSON.stringify(body) }),
+  heartbeatRun: (runId, body, signal) =>
+    req(`/tasks/runs/${runId}/heartbeat`, { method: "PATCH", signal, body: JSON.stringify(body) }),
   releaseLease: (runId, body) =>
     req(`/tasks/runs/${runId}/release`, { method: "POST", body: JSON.stringify(body) }),
   patchRunStatus: (runId, body) =>

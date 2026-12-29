@@ -68,20 +68,38 @@ export function serializeLeaseProbes(probe) {
  * @param {(e: Error) => void} p.abort      心跳判定需要中断时调用（index.js 里指向当前 AbortController）
  * @param {() => object} [p.getCheckpoint]  每次心跳取最新执行态
  * @param {number} [p.intervalMs]
+ * @param {number} [p.timeoutMs] Maximum duration of a single renewal request.
  */
-export function startLeaseKeeper({ api, runId, owner, leaseVersion, abort, getCheckpoint, ttlS = LEASE_TTL_S, intervalMs }) {
+export function startLeaseKeeper({ api, runId, owner, leaseVersion, abort, getCheckpoint, ttlS = LEASE_TTL_S, intervalMs, timeoutMs = heartbeatIntervalMs(ttlS) }) {
   let stopped = false;
   let lost = false;
+  let expiry;
+  function armExpiry(started) {
+    clearTimeout(expiry);
+    // Count from the request, so a slow response never grants extra lease time.
+    const remaining = ttlS * 1000 - (performance.now() - started);
+    expiry = setTimeout(() => {
+      stopped = true;
+      clearInterval(timer);
+      abort(new Error("lease_unverified"));
+    }, Math.max(0, remaining));
+    expiry.unref?.();
+  }
   const beat = serializeLeaseProbes(async () => {
     if (stopped) return "lease_unverified";
+    const started = performance.now();
     let reason;
     try {
       const res = await api.heartbeatRun(runId, {
         owner, leaseVersion, ttlS, checkpoint: getCheckpoint?.(),
-      });
+      }, AbortSignal.timeout(timeoutMs));
+      if (stopped) return "lease_unverified";
       if (res?.ok === false) reason = "lease_lost";
       else if (res?.ok !== true) return "lease_unverified";
-      else if (res.action === "continue") return "continue";
+      else if (res.action === "continue") {
+        armExpiry(started);
+        return "continue";
+      }
       else if (res.action === "pause") reason = "paused";
       else if (res.action === "stop") reason = "cancelled";
       else return "lease_unverified";
@@ -95,6 +113,7 @@ export function startLeaseKeeper({ api, runId, owner, leaseVersion, abort, getCh
   });
   const timer = setInterval(() => void beat(), intervalMs || heartbeatIntervalMs(ttlS));
   timer.unref?.();
+  armExpiry(performance.now());
   return {
     leaseVersion,
     isLost: () => lost,
@@ -102,6 +121,7 @@ export function startLeaseKeeper({ api, runId, owner, leaseVersion, abort, getCh
     stop: () => {
       stopped = true;
       clearInterval(timer);
+      clearTimeout(expiry);
       return beat();
     },
   };
