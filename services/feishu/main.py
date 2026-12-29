@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -34,18 +35,24 @@ logger = logging.getLogger("feishu")
 
 
 def main() -> None:
-    init_db()
     settings = get_settings()
     if not settings.feishu_app_id or not settings.feishu_app_secret:
         logger.error("缺少 FEISHU_APP_ID / FEISHU_APP_SECRET，请在 .env 中配置。")
-        return
+        raise SystemExit(2)
+    if os.environ.get("FEISHU_REQUIRE_ALLOWLIST") == "true" and (
+        not settings.feishu_bot_open_id.strip()
+        or not any(item.strip() for item in settings.feishu_allowed_open_ids.split(","))
+    ):
+        logger.error("常驻模式必须指定机器人 open_id 和至少一位授权用户。")
+        raise SystemExit(2)
 
     try:
         import lark_oapi as lark  # noqa: F401
     except ImportError:
         logger.error("未安装 lark-oapi。请在 services/api 依赖中加入 lark-oapi 后 uv sync。")
-        return
+        raise SystemExit(2)
 
+    init_db()
     from lark_oapi import Client, EventDispatcherHandler, LogLevel, ws
     from lark_oapi.event.callback.model.p2_card_action_trigger import (
         CallBackCard,

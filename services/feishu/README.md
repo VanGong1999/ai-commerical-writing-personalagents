@@ -9,10 +9,10 @@
 pnpm dev:feishu
 ```
 
-需同时跑 API / worker / agent-worker（写作任务入队执行）：
+单独启动只负责接收消息。需要写作和提醒时，在未单独启动进程的环境里用以下命令同时启用 API、两类 Worker、飞书和调度器。
 
 ```text
-pnpm dev:api | pnpm dev:worker | pnpm dev:agent-worker | pnpm dev:web | pnpm dev:feishu
+pnpm xzm stack up --feishu --scheduler
 ```
 
 `pnpm dev:stack` 会提示上述终端列表。
@@ -34,28 +34,35 @@ pnpm dev:api | pnpm dev:worker | pnpm dev:agent-worker | pnpm dev:web | pnpm dev
 |------|------|
 | `FEISHU_APP_ID` | 应用 ID |
 | `FEISHU_APP_SECRET` | 应用密钥 |
-| `FEISHU_GROUP_POLICY` | `mention`（默认，群聊需 @）或 `always` |
-| `FEISHU_DEFAULT_CHAT_ID` | 主动推送默认 chat_id；空则用最近会话绑定 |
+| `FEISHU_BOT_OPEN_ID` | 机器人自身 open_id，用于区分群里 @ 的对象 |
+| `FEISHU_ALLOWED_OPEN_IDS` | 允许访问本工作区的发送者 open_id，逗号分隔。开发模式留空允许所有有身份的发送者，共享整个工作区，只在可信环境使用 |
+| `FEISHU_GROUP_POLICY` | `mention`（默认，控制命令需 @，写作触发词仍可唤起）或 `always` |
+| `FEISHU_DEFAULT_CHAT_ID` | 仅供无会话来源的主动推送使用。留空不外发全局通知，绑定会话的消息只回原会话 |
 | `FEISHU_WATCHDOG_STUCK_MINUTES` | AgentRun 卡住告警分钟（默认 15） |
 | `FEISHU_PROGRESS_VERBOSE` | `false` 合并进度；`true` 逐条 tool |
 
 ## 服务器部署（飞书对话）
 
-与本地相同的进程模型：API + Python worker + agent-worker + 本服务；**Web 可选**。长连接由本进程主动连飞书，机器只需出网，一般不必为飞书开公网入站。
+长连接由飞书进程主动建立，只需要出网。每个工作区只运行一个飞书监听器和一个调度器。Web 可选。常驻部署先设置上表的应用凭据、机器人和用户 open_id、模型凭据以及至少 32 字符的随机 `LOCAL_API_TOKEN`。不要将密钥写入命令行、日志或 Git。
+
+以下方式在独立的 Docker 环境启用，端口 6379 和 8000 必须可用。Compose 使用自己的数据卷，**不会自动接管本地开发库**。已有部署先备份数据库、附件与会话，再按相同版本迁移。私有知识文件默认不打包，按需将目录只读挂载至各检索进程的 `/workspace/knowledge`。
 
 ```bash
-# 服务器上（systemd / tmux / pnpm xzm stack up --feishu 均可）
-pnpm docker:up
-pnpm dev:api && pnpm dev:worker && pnpm dev:agent-worker && pnpm dev:feishu
+docker compose -f docker-compose.yml -f docker-compose.always-on.yml --profile app config --quiet
+docker compose -f docker-compose.yml -f docker-compose.always-on.yml --profile app up -d --build
+docker compose -f docker-compose.yml -f docker-compose.always-on.yml --profile app ps
 ```
 
-配好模型 Key；验收：私聊机器人 → 有回复 → 短任务有进度与完成推送。
+- 基础配置不启动飞书。叠加配置启用退出后重启，手动停止的进程保持停止。健康检查只控制启动顺序，不能检测长连接假死。
+- 先在测试会话私聊 `/status`，再发「十分钟后提醒我检查校样」，用 `/timers` 核对。重启调度器后核对原会话只收到一次、其他会话无通知。暂停或取消前先核对任务和确认卡片。
+- 查不到提醒时依次检查调度器心跳、任务的下次执行时间、会话是否已重置和发件箱错误。旧会话失效时在新会话重新创建。不要盲目重放未知结果的写操作。
+- 更新代码要让 API、Worker、飞书和调度器使用同一版本。回滚先停止接收新任务，再恢复配套镜像和数据。用 `stop` 保留数据卷。
 
 ## 行为摘要
 
 - **单聊**：任意文本 → Supervisor。
 - **群聊**：默认需 @ Bot；或命中「帮我写 / 生成核心梗…」等写作触发词。
-- **控制命令**：`/help` `/status` `/reset` `/project` `/followup`
+- **控制命令**：`/help` `/status` `/reset` `/project` `/followup` `/timers`
 - **确认**：互动卡片批准/拒绝（也可用文字「批准」「拒绝」）；统一走 `respond_conversation_impl`。
 - **主动**：scheduler `gap_scan` 提案 / 定时任务 / AgentRun 完成会 announce 到绑定 chat。
 - **会话**：单用户 `demo_user`；按 `external_chat_id` 隔离；`/project` 绑定写作项目（跨 Web/飞书共享记忆）。

@@ -110,8 +110,22 @@ services:
       MILVUS_URI: http://milvus:19530
     volumes:
       - dbdata:/data
+      - uploads:/workspace/services/api/data
     ports:
       - "127.0.0.1:8000:8000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import os, urllib.request
+          req = urllib.request.Request("http://127.0.0.1:8000/health",
+              headers={"x-xzm-local-token": os.environ["LOCAL_API_TOKEN"]})
+          urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=3).close()
+      interval: 10s
+      timeout: 5s
+      retries: 10
     depends_on:
       redis:
         condition: service_healthy
@@ -127,18 +141,15 @@ services:
       REDIS_URL: redis://redis:6379/0
       USE_PI_AGENT_WORKER: "true"
       AGENT_DEFER_TO_PI: "true"
-      PYTHONPATH: /app:/job-worker
-    working_dir: /app
-    # 镜像已 COPY /job-worker；volumes 仅热更新，缺挂载时仍可跑
-    command: ["uv", "run", "python", "/job-worker/main.py"]
+    command: ["python", "/workspace/services/job-worker/main.py"]
     volumes:
-      - ./services/job-worker:/job-worker:ro
-      - ./packages:/packages:ro
-      - ./knowledge:/knowledge:ro
       - dbdata:/data
+      - uploads:/workspace/services/api/data
     depends_on:
-      - api
-      - redis
+      api:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
 
   agent-worker:
     profiles: ["app"]
@@ -153,9 +164,14 @@ services:
       JOB_AGENT_QUEUE_KEY: jobs:agent
       # 官方默认：自研 tool loop；需要实验 Pi 时再设 AGENT_USE_PI=true
       AGENT_USE_PI: "false"
+      AGENT_SESSION_ROOT: /sessions
+    volumes:
+      - sessions:/sessions
     depends_on:
-      - api
-      - redis
+      api:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
 
   scheduler:
     profiles: ["app"]
@@ -167,18 +183,20 @@ services:
       DATABASE_URL: sqlite:////data/dev.db
       REDIS_URL: redis://redis:6379/0
       SCHEDULER_INTERVAL_S: "60"
-      PYTHONPATH: /app:/scheduler
-    command: ["uv", "run", "python", "/scheduler/main.py"]
+    command: ["python", "/workspace/services/scheduler/main.py"]
     volumes:
-      - ./services/scheduler:/scheduler:ro
-      - ./packages:/packages:ro
       - dbdata:/data
+      - uploads:/workspace/services/api/data
     depends_on:
-      - api
-      - redis
+      api:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
 
 volumes:
   dbdata:
+  uploads:
+  sessions:
   redisdata:
   miniodata:
   etcddata:

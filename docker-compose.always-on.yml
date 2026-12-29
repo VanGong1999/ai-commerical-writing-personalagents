@@ -1,0 +1,37 @@
+# Explicit opt-in. Keep one Feishu listener and one scheduler per workspace.
+services:
+  redis:
+    restart: unless-stopped
+  api:
+    restart: unless-stopped
+  job-worker:
+    restart: unless-stopped
+  agent-worker:
+    restart: unless-stopped
+  scheduler:
+    restart: unless-stopped
+  feishu:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: services/api/Dockerfile
+    restart: unless-stopped
+    env_file: [.env]
+    environment:
+      DATABASE_URL: sqlite:////data/dev.db
+      REDIS_URL: redis://redis:6379/0
+      USE_PI_AGENT_WORKER: "true"
+      FEISHU_APP_ID: ${FEISHU_APP_ID:?Set FEISHU_APP_ID}
+      FEISHU_APP_SECRET: ${FEISHU_APP_SECRET:?Set FEISHU_APP_SECRET}
+      FEISHU_BOT_OPEN_ID: ${FEISHU_BOT_OPEN_ID:?Set FEISHU_BOT_OPEN_ID}
+      FEISHU_ALLOWED_OPEN_IDS: ${FEISHU_ALLOWED_OPEN_IDS:?Set FEISHU_ALLOWED_OPEN_IDS}
+      FEISHU_REQUIRE_ALLOWLIST: "true"
+    command: ["python", "/workspace/services/feishu/main.py"]
+    volumes:
+      - dbdata:/data
+      - uploads:/workspace/services/api/data
+    depends_on:
+      api:
+        condition: service_healthy
+      redis:
+        condition: service_healthy

@@ -87,7 +87,7 @@ class Settings(BaseSettings):
     feishu_allowed_open_ids: str = ""
     # group: mention=群聊需 @bot；always=群聊任意消息都响应
     feishu_group_policy: str = "mention"
-    # 主动推送默认目标（open chat_id）；空则用最近一次飞书会话绑定
+    # 无会话的主动推送目标（open chat_id）；留空时不向任何会话兜底投递
     feishu_default_chat_id: str = ""
     # 卡住的 AgentRun 超过该分钟数则 Watchdog 提醒
     feishu_watchdog_stuck_minutes: int = 15
