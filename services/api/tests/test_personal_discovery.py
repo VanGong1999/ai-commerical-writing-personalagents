@@ -98,3 +98,26 @@ def test_knowledge_root_and_unavailable_index_are_distinct_from_hits(space, tmp_
     index.write_text(json.dumps([{"title": "复核大纲", "path":"guide.md","id":"guide"}]))
     text, detail = asyncio.run(_execute_supervisor_tool("search_knowledge", args, session, conv))
     assert detail["hits"][0]["id"] == "guide"
+
+
+def test_routine_create_update_and_resume_choose_future_occurrence(space):
+    from app.models import ScheduledTask, utcnow
+    from datetime import timezone
+    session, conv, bot = space
+
+    def tool(operation, **args):
+        return asyncio.run(execute_bot_tool(operation, args, session, conv, bot))[1]
+
+    assert tool("routine_create", cron="*/5 * * * *")["error"] == "high_frequency_requires_confirmation"
+    assert tool("routine_create", cron="invalid")["error"] == "invalid_schedule"
+    rid = tool("routine_create", cron="1h")["routine_id"]
+    row = session.get(ScheduledTask, rid)
+    assert row.next_run_at.replace(tzinfo=timezone.utc) > utcnow()
+    prior = row.next_run_at
+    assert tool("routine_update", routine_id=rid, cron="10m")["error"] == "high_frequency_requires_confirmation"
+    assert tool("routine_update", routine_id=rid, cron="bad", enabled=False)["error"] == "invalid_schedule"
+    assert row.enabled and row.next_run_at == prior
+    tool("routine_update", routine_id=rid, cron="2h", enabled=False)
+    assert not row.enabled
+    tool("routine_update", routine_id=rid, enabled=True)
+    assert row.enabled and (row.next_run_at.replace(tzinfo=timezone.utc)-utcnow()).total_seconds() > 7100

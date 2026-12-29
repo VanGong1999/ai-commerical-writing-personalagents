@@ -64,7 +64,7 @@ async function ensureRedis() {
     await redis.connect();
     await redis.ping();
     redisOk = true;
-    console.log("[agent-worker] redis connected", config.redisUrl);
+    console.log("[agent-worker] redis connected");
   } catch (err) {
     redisOk = false;
     console.warn("[agent-worker] redis unavailable, will poll API jobs:", err.message);

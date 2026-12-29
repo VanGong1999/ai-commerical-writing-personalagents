@@ -388,9 +388,9 @@ def render_event(ev: AgentEvent) -> str:
 
     if ev.source in {"web", "feishu", "feishu_candidate", "confirm"}:
         text = str(payload.get("message") or payload.get("text") or "").strip()
-        preview = text[:60] + ("…" if len(text) > 60 else "")
-        spill = f" （全文续读：本会话 Message；{ptr.lstrip(' | ')}）" if (len(text) > 60 or ptr) else ""
-        return f"[{ev.source}] {preview}{spill}" if preview else f"[{ev.source}]（空消息）{ptr}"
+        # This is the only Message persisted for a merged batch. Keep every
+        # instruction intact and let the shared context budget reject oversize input.
+        return f"[{ev.source}] {text or '（空消息）'}{ptr}"
 
     if ev.source == "job_done":
         agent_id = payload.get("agent_id") or payload.get("agentId") or "?"

@@ -11,6 +11,7 @@ from sqlmodel import Session, select
 
 from .agent_colleagues import agent_id_from_bot_id, bot_id_aliases, canonical_members, is_agent_colleague_id
 from .memory_service import cas_write_memory, ensure_store
+from .scheduling import routine_due
 from .models import Bot, BotSkill, BotTeam, MemoryFile, ScheduledTask, new_id, utcnow
 
 CHIEF_BOT_ID = "chief"
@@ -207,7 +208,7 @@ def _seed_eggbot_routines(session: Session) -> None:
             quiet_policy=s["quiet_policy"],
         )
         if row is None:
-            session.add(ScheduledTask(id=s["id"], **data))
+            session.add(ScheduledTask(id=s["id"], next_run_at=routine_due(s["cron_or_interval"], utcnow()), **data))
     session.commit()
 
 
@@ -555,11 +556,13 @@ def import_from_template(
         rid = rt.get("id") or f"bot.{bot.id}.{new_id()[:8]}"
         if session.get(ScheduledTask, rid):
             continue
+        spec = rt.get("cron_or_interval") or "1h"
+        due = routine_due(spec, utcnow()) if rt.get("enabled") and rt.get("trigger_type") != "event" else None
         session.add(
             ScheduledTask(
-                id=rid,
+                id=rid, next_run_at=due,
                 name=rt.get("name") or f"{bot.name}例程",
-                cron_or_interval=rt.get("cron_or_interval") or "1h",
+                cron_or_interval=spec,
                 enabled=bool(rt.get("enabled", False)),
                 owner_scope="bot",
                 description=rt.get("description"),

@@ -168,7 +168,7 @@ def next_queued_worker_job(session):
 async def main_loop() -> None:
     init_db()
     settings = get_settings()
-    logger.info("job-worker started redis=%s db=%s", settings.redis_url, settings.database_url)
+    logger.info("job-worker started")
     try:
         with Session(engine) as session:
             recover_orphaned_jobs(session)

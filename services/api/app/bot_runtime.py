@@ -31,6 +31,7 @@ from .disturb_policy import build_catch_up_summary, decide_disturb, mark_reporte
 from .llm_service import chat_completion
 from .personal_agent_output import validate_tool_batch, IncompleteAgentOutput, actual_usage, validate_agent_output
 from .settings import get_settings
+from .scheduling import minimum_interval_seconds, routine_due
 from .models import (
     Bot,
     BotSkill,
@@ -206,6 +207,7 @@ BOT_EXTRA_TOOLS: list[dict[str, Any]] = [
                 "type": "object",
                 "properties": {
                     "routine_id": {"type": "string"},
+                    "confirm_high_freq": {"type": "boolean", "description": "仅在用户已确认高频费用时设置"},
                     "enabled": {"type": "boolean"},
                     "cron": {"type": "string"},
                     "prompt": {"type": "string"},
@@ -615,14 +617,17 @@ def _resolve_bot_ref(session: Session, bot_id: str | None, bot_name: str | None)
     return None
 
 
-def _min_interval_seconds(cron_or_interval: str) -> int | None:
-    s = (cron_or_interval or "").strip().lower()
-    m = re.fullmatch(r"(\d+)\s*([smhdw])", s)
-    if m:
-        n, u = int(m.group(1)), m.group(2)
-        return n * {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}[u]
-    # cron：粗略认为可能很频繁，交给调用方用 confirm_high_freq
-    return None
+def _routine_time(spec, args, detail):
+    try:
+        due = routine_due(spec, utcnow())
+        secs = minimum_interval_seconds(spec)
+    except (ValueError, OverflowError) as exc:
+        detail["error"] = "invalid_schedule"
+        return None, f"例程时间无效：{exc}"
+    if secs is not None and secs < 3600 and args.get("confirm_high_freq") is not True:
+        detail["error"] = "high_frequency_requires_confirmation"
+        return None, f"例程 {spec} 每小时可能执行多次，请先核实频率并确认费用。"
+    return due, None
 
 
 async def execute_bot_tool(
@@ -841,20 +846,16 @@ async def execute_bot_tool(
         cron = str(args.get("cron") or "1h")
         trigger_type = str(args.get("trigger_type") or "schedule")
         event_filter = args.get("event_filter") if isinstance(args.get("event_filter"), dict) else None
-        # 频率护栏只约束 schedule 型；event 型按事件触发，不按时钟
+        due = None
         if trigger_type != "event":
-            secs = _min_interval_seconds(cron)
-            if secs is not None and secs < 3600 and not args.get("confirm_high_freq"):
-                detail['error'] = 'high_frequency_requires_confirmation'
-                return (
-                    f"例程频率 {cron} 低于每小时一次，成本高。若确认请设 confirm_high_freq=true。",
-                    detail,
-                )
+            due, error = _routine_time(cron, args, detail)
+            if error:
+                return error, detail
         rid = f"bot.{bot.id}.{new_id()[:8]}"
         row = ScheduledTask(
             id=rid,
             name=str(args.get("name") or f"{bot.name}例程"),
-            cron_or_interval=cron,
+            cron_or_interval=cron, next_run_at=due,
             enabled=True,
             owner_scope="bot",
             payload_template={"type": "bot.routine", "bot_id": bot.id, "project_id": conv.project_id},
@@ -888,10 +889,20 @@ async def execute_bot_tool(
         row = session.get(ScheduledTask, str(args.get("routine_id")))
         if not row or row.bot_id not in bot_id_aliases(bot.id):
             return "找不到例程。", detail
+        enabling = args.get("enabled") is True and not row.enabled
+        cron = str(args.get("cron", row.cron_or_interval)).strip()
+        if row.trigger_type != "event" and ("cron" in args or enabling):
+            due, error = _routine_time(cron, args, detail)
+            if error:
+                return error, detail
+            if enabling:
+                from .schedule_lifecycle import guard_schedule_activation
+                guard_schedule_activation(session, row)
+            row.next_run_at = due
         if "enabled" in args:
             row.enabled = bool(args["enabled"])
-        if args.get("cron"):
-            row.cron_or_interval = str(args["cron"])
+        if "cron" in args:
+            row.cron_or_interval = cron
         if args.get("prompt") is not None:
             row.prompt = str(args["prompt"])
         if args.get("quiet_policy"):
@@ -1068,7 +1079,11 @@ async def execute_bot_tool(
         rows = list(session.exec(select(ScheduledTask).where(ScheduledTask.bot_id != None)))  # noqa: E711
         findings = []
         for r in rows:
-            secs = _min_interval_seconds(r.cron_or_interval)
+            try:
+                secs = minimum_interval_seconds(r.cron_or_interval) if r.trigger_type != "event" else None
+            except (ValueError, OverflowError):
+                findings.append({"id": r.id, "issue": "invalid_schedule", "cron": r.cron_or_interval})
+                continue
             if r.enabled and secs is not None and secs < 3600:
                 findings.append({"id": r.id, "issue": "too_frequent", "cron": r.cron_or_interval})
             if r.enabled and r.run_count == 0 and r.last_run_at is None:

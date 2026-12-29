@@ -337,6 +337,18 @@ def _dispatch_schedule(session, task, now, settings):
         session.add(task)
         session.commit()
         return
+    # Old bot seeds had no first occurrence. A null timestamp does not
+    # authorize running every weekday and weekly audit at process startup.
+    if (task.bot_id and task.next_run_at is None and task.last_run_at is None
+            and _parse_once(task.cron_or_interval) is None):
+        first = _next_run_at(task.cron_or_interval, now)
+        session.execute(update(ScheduledTask).where(
+            ScheduledTask.id == task.id, ScheduledTask.enabled == True,
+            ScheduledTask.next_run_at.is_(None), ScheduledTask.last_run_at.is_(None),
+            ScheduledTask.cron_or_interval == task.cron_or_interval,
+        ).values(next_run_at=first, enabled=first is not None))
+        session.commit()
+        return
     if not _is_due(task, now):
         return
     occurrence = _claim_schedule(session, task, now)

@@ -28,3 +28,20 @@ def test_repeat_bootstrap_preserves_author_bot_and_routine_configuration(tmp_pat
             assert routine.prompt == '作者自选审计范围'
     finally:
         engine.dispose()
+
+
+def test_seeded_audits_wait_for_their_first_calendar_occurrence(tmp_path):
+    from datetime import timezone
+    from app.models import utcnow
+    from app.scheduling import next_cron
+    from sqlmodel import select
+    engine = create_engine('sqlite:///' + str(tmp_path / 'fresh.db'))
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        seed_system_bots(session)
+        rows = session.exec(select(ScheduledTask).where(ScheduledTask.enabled == True)).all()
+        assert len(rows) == 3
+        for task in rows:
+            assert task.next_run_at and task.next_run_at.replace(tzinfo=timezone.utc) == next_cron(
+                task.cron_or_interval, utcnow())
+    engine.dispose()

@@ -151,3 +151,24 @@ def initial_run_at(spec: str, now: datetime) -> datetime:
     if result is None:
         raise ValueError("未找到有效的下一次执行时间")
     return result
+
+
+def routine_due(spec: str, now: datetime) -> datetime:
+    due = initial_run_at(spec, now)
+    if due <= now:
+        raise ValueError("例程时间必须在未来")
+    return due
+
+
+def minimum_interval_seconds(spec: str) -> int | None:
+    """Any two allowed minutes within a matching hour imply sub-hourly work."""
+    interval = parse_interval(spec)
+    if interval is not None:
+        return int(interval.total_seconds())
+    if parse_once(spec) is not None:
+        return None
+    values, _ = parse_cron(spec)
+    times = sorted(hour * 60 + minute for hour in values[1] for minute in values[0])
+    if len(times) < 2:
+        return None
+    return min(b - a for a, b in zip(times, times[1:])) * 60

@@ -20,6 +20,7 @@ IRREVERSIBLE_TOOLS = frozenset(
         "schedule_task",
         "manage_schedule",
         "routine_create",
+        "routine_update",
         "bot_create",
         "bot_update",
         "delegate_to_bot",

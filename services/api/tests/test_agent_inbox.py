@@ -134,3 +134,14 @@ def test_reap_stale_processing():
         assert any(s.id == ev.id for s in stale)
         session.refresh(ev)
         assert ev.status == "failed"
+
+
+def test_merged_user_turns_preserve_late_constraints_in_order():
+    suffix = "不要改稿，先给方案并等我确认。"
+    events = [
+        AgentEvent(conversation_id="c", source="feishu", payload={"message": "故事背景" * 90 + suffix}),
+        AgentEvent(conversation_id="c", source="web", payload={"message": "补充要求" * 70 + "保留结尾。"}),
+    ]
+    text = merge_user_messages(events)
+    assert suffix in text and text.index(suffix) < text.index("保留结尾。")
+    assert "全文续读" not in text
