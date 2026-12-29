@@ -58,7 +58,7 @@ def main() -> None:
     ensure_async_runtime()
 
     def on_message(data):
-        handle_message_event_sync(data)
+        handle_message_event_sync(data, bot_open_id=settings.feishu_bot_open_id or None)
 
     def on_card(data):
         result = handle_card_event_sync(data)
@@ -92,7 +92,7 @@ def main() -> None:
     logger.info(
         "feishu ws starting… group_policy=%s default_chat=%s",
         settings.feishu_group_policy,
-        settings.feishu_default_chat_id or "(latest bind)",
+        settings.feishu_default_chat_id or "(disabled)",
     )
     try:
         client.start()

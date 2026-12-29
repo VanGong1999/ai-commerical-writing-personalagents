@@ -114,9 +114,15 @@ def test_sdk_envelope_duplicate_dispatch(database, monkeypatch):
         dispatched.append(item)
     monkeypatch.setattr(handler, "handle_message_async", receive)
     message = SimpleNamespace(message_id="om-123", content='{"text":"批准"}', chat_id="chat")
-    sdk = SimpleNamespace(event=SimpleNamespace(message=message, sender=None))
+    sdk = SimpleNamespace(event=SimpleNamespace(message=message, sender=SimpleNamespace(
+        sender_id=SimpleNamespace(open_id="trusted"))))
+    monkeypatch.setattr(handler.get_settings(), "feishu_allowed_open_ids", "trusted")
     for _ in range(2):
         handler.handle_message_event_sync(sdk)
+    sdk.event.sender.sender_id.open_id = "unknown"
+    handler.handle_message_event_sync(sdk)
+    sdk.event.sender = None
+    handler.handle_message_event_sync(sdk)
     assert len(hints) == 2 and hints[0]["id"] == hints[1]["id"]
     for hint in hints:
         asyncio.run(handler._dispatch_ingress(hint["id"]))

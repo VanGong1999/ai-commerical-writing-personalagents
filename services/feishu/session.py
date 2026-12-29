@@ -35,7 +35,7 @@ def find_or_create_conversation(
         )
     ).first()
     if conv:
-        if open_id and conv.external_open_id != open_id:
+        if open_id and conv.external_open_id != open_id and not find_pending_confirm(session, conv.id):
             conv.external_open_id = open_id
             conv.updated_at = utcnow()
             session.add(conv)

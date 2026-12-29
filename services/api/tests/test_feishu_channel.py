@@ -101,3 +101,31 @@ def test_upsert_delivery_bind():
         b2 = upsert_delivery_bind(session, conversation_id=conv.id, chat_id="oc_y", open_id="ou_x")
         assert b1.id == b2.id
         assert b2.chat_id == "oc_y"
+
+
+def test_busy_followup_persists_and_timer_list_is_local(monkeypatch):
+    import asyncio
+    import handler
+    from app.models import AgentEvent, ScheduledTask
+    with Session(engine) as session:
+        conv = find_or_create_conversation(session, open_id="u", chat_id="busy")
+        monkeypatch.setattr(handler, "_BUSY", {"busy"})
+        asyncio.run(handler._handle_control(session, conv, "followup", "继续核对"))
+        event = session.exec(select(AgentEvent).where(AgentEvent.conversation_id == conv.id)).one()
+        assert event.payload["message"] == "继续核对" and event.status == "pending"
+        session.add(ScheduledTask(id="test-alarm", name="周报", cron_or_interval="1h", enabled=True,
+            owner_scope="assistant", payload_template={"conversation_id":conv.id, "delivery":{
+                "conversation_id":conv.id, "channel":"feishu", "chat_id":"busy"}}))
+        session.commit()
+        decision = decide_ingress(chat_type="p2p", text="/timers", mentioned=False)
+        assert decision.command == "timers"
+        reply = asyncio.run(handler._handle_control(session, conv, "timers", ""))
+        assert "周报" in reply and "test-alarm" in reply
+
+
+def test_group_controls_require_addressing_and_distinct_mentions():
+    from types import SimpleNamespace
+    from ingress import message_mentions_bot
+    assert not message_mentions_bot(SimpleNamespace(content="@_user_1"), "ours")
+    assert decide_ingress(chat_type="group", text="/reset", mentioned=False).action != "control"
+    assert decide_ingress(chat_type="group", text="/reset", mentioned=True).command == "reset"

@@ -27,7 +27,7 @@ WRITING_TRIGGERS = (
 
 _MENTION_RE = re.compile(r"@_user_\d+")
 _CONTROL_RE = re.compile(
-    r"^/(status|reset|followup|project|help|bots|team)(?:\s+(.*))?$",
+    r"^/(status|timers|reset|followup|project|help|bots|team)(?:\s+(.*))?$",
     re.IGNORECASE | re.DOTALL,
 )
 _BOT_AT_RE = re.compile(r"@([^\s@，,。.!！？?：:；;]+)")
@@ -124,6 +124,9 @@ def decide(
         if not cleaned and not bot_ids:
             return PolicyDecision(action="ignore", reason="empty")
         ctrl = parse_control(cleaned or (text or "").strip())
+        if ctrl and chat_type.lower() not in {"p2p","private","dm"} and not (
+                mentioned or bot_ids or group_policy.lower() == "always"):
+            return PolicyDecision(action="ignore", reason="group_no_mention")
         if ctrl:
             return PolicyDecision(
                 action="control",

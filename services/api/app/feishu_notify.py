@@ -66,34 +66,11 @@ def upsert_delivery_bind(
 
 
 def resolve_announce_chat_id(session: Session, conversation_id: str | None = None) -> str | None:
-    settings = get_settings()
-    if conversation_id:
-        bind = session.exec(
-            select(FeishuDeliveryBind).where(FeishuDeliveryBind.conversation_id == conversation_id)
-        ).first()
-        if bind and bind.chat_id:
-            return bind.chat_id
-        conv = session.get(Conversation, conversation_id)
-        if conv and conv.external_chat_id:
-            return conv.external_chat_id
-    if settings.feishu_default_chat_id:
-        return settings.feishu_default_chat_id
-    latest = session.exec(
-        select(FeishuDeliveryBind).order_by(FeishuDeliveryBind.updated_at.desc())
-    ).first()
-    if latest:
-        return latest.chat_id
-    feishu_convs = list(
-        session.exec(
-            select(Conversation)
-            .where(Conversation.source == "feishu")
-            .order_by(Conversation.updated_at.desc())
-        )
-    )
-    for feishu_conv in feishu_convs:
-        if feishu_conv.external_chat_id and not str(feishu_conv.external_chat_id).startswith("archived:"):
-            return feishu_conv.external_chat_id
-    return None
+    if not conversation_id:
+        return get_settings().feishu_default_chat_id or None
+    from .feishu_outbox import origin_chat
+    conv = session.get(Conversation, conversation_id, populate_existing=True)
+    return origin_chat(session, conv) if conv else None
 
 
 def create_message(client, chat_id: str, msg_type: str, content: str, *, request_uuid: str | None = None):
@@ -137,9 +114,12 @@ def announce_text(
     chat_id: str | None = None,
     title: str = "通知",
 ) -> bool:
-    target = chat_id or resolve_announce_chat_id(session, conversation_id)
+    target = resolve_announce_chat_id(session, conversation_id) if conversation_id else (
+        chat_id or resolve_announce_chat_id(session))
+    if chat_id and target != chat_id:
+        return False
     if not target:
-        logger.info("no feishu chat to announce: %.60s", text)
+        logger.info("no bound feishu chat to announce")
         return False
     from .feishu_markdown import looks_like_markdown, md_cards
 
@@ -158,7 +138,10 @@ def announce_card(
     conversation_id: str | None = None,
     chat_id: str | None = None,
 ) -> bool:
-    target = chat_id or resolve_announce_chat_id(session, conversation_id)
+    target = resolve_announce_chat_id(session, conversation_id) if conversation_id else (
+        chat_id or resolve_announce_chat_id(session))
+    if chat_id and target != chat_id:
+        return False
     if not target:
         logger.info("no feishu chat to announce card")
         return False

@@ -27,14 +27,17 @@ logger = logging.getLogger("feishu.handler")
 
 # 群聊静默缓冲（仅本进程，供调试/漏斗观察）
 _SILENT_BUFFER: deque[dict[str, Any]] = deque(maxlen=200)
-# chat_id -> 进行中的 followup 文本队列
-_FOLLOWUPS: dict[str, deque[str]] = {}
 _BUSY: set[str] = set()
 
 _delivery: Delivery | None = None
 _queue: asyncio.PriorityQueue | None = None
 _loop: asyncio.AbstractEventLoop | None = None
 _seq = 0  # PriorityQueue 同优先级保序
+
+
+def _allowed_sender(open_id):
+    allowed = {x.strip() for x in get_settings().feishu_allowed_open_ids.split(",") if x.strip()}
+    return bool(open_id) and (not allowed or open_id in allowed)
 
 
 def set_delivery(d: Delivery) -> None:
@@ -330,6 +333,8 @@ async def handle_message_async(item: dict[str, Any]) -> dict[str, Any] | None:
     open_id = str(item.get("open_id") or "")
     chat_id = str(item.get("chat_id") or "")
     chat_type = str(item.get("chat_type") or "p2p")
+    if not chat_id or not _allowed_sender(open_id):
+        return
     decision = item.get("_decision") or _message_decision(item)
     delivery = get_delivery()
 
@@ -354,6 +359,7 @@ async def handle_message_async(item: dict[str, Any]) -> dict[str, Any] | None:
             conv = session.get(Conversation, cid) if cid else None
             if not (target and conv and target.conversation_id == cid and conv.user_id == DEMO_USER
                     and conv.source == "feishu" and conv.external_chat_id == chat_id
+                    and conv.external_open_id == open_id
                     and any(action.get("type") == "confirm_required" for action in target.actions or [])):
                 note = "收到请求时没有待确认操作。" if not message_id else "原确认请求已失效。"
                 delivery.text(chat_id, note)
@@ -497,6 +503,15 @@ async def _handle_control(
     if command == "reset":
         new_conv = reset_conversation(session, conv)
         return f"已重置本 chat 会话（新 id={new_conv.id[:8]}…）。项目记忆未清除。"
+    if command == "timers":
+        from app.personal_agent.timers import list_schedules
+        offset = int(arg) if arg.isascii() and arg.isdecimal() and len(arg) <= 6 else 0
+        page = list_schedules(session, conv, offset)
+        lines = [f"{row['name']} · {row['task_id']} · {row['next_run'] or '已停用'}"
+                 for row in page["schedules"]]
+        if page["next_offset"] is not None:
+            lines.append(f"下一页 /timers {page['next_offset']}")
+        return "\n".join(lines) or "当前会话没有定时任务。"
     if command == "status":
         pending = find_pending_confirm(session, conv.id)
         project_title = "—"
@@ -514,7 +529,7 @@ async def _handle_control(
             f"绑定项目：{project_title}",
             f"状态：{busy}",
             f"待确认：{'有 — ' + (pending.content or '')[:80] if pending else '无'}",
-            f"静默缓冲条数：{len(_SILENT_BUFFER)}",
+            f"本会话静默缓冲条数：{sum(row['chat_id'] == conv.external_chat_id for row in _SILENT_BUFFER)}",
         ]
         return "\n".join(lines)
     if command == "followup":
@@ -525,7 +540,9 @@ async def _handle_control(
             await _run_chat(session, conv, chat_id, arg, dedupe_key=ingress_id)
             return "已加入 followup 队列。"
         if chat_id in _BUSY:
-            _FOLLOWUPS.setdefault(chat_id, deque()).append(arg)
+            from app.agent_inbox import submit_event
+            submit_event(session, conversation_id=conv.id, source="feishu",
+                         payload={"message": arg, "chat_id": chat_id, "project_id": conv.project_id})
             return "已加入 followup 队列。"
         # 空闲则直接跑
         await _run_chat(session, conv, chat_id, arg)
@@ -610,6 +627,11 @@ def _bind_project(session: Session, conv: Conversation, arg: str) -> str:
 async def handle_card_async(item: dict[str, Any]) -> dict[str, Any]:
     """处理卡片按钮；返回 toast/card 更新给飞书 SDK。"""
     value = item.get("value") or {}
+    denied = {"toast": {"type": "error", "content": "确认请求无效，请在原会话核对待办。"}}
+    open_id = str(item.get("open_id") or "")
+    if (not isinstance(value, dict) or type(value.get("approve")) is not bool
+            or not item.get("chat_id") or not _allowed_sender(open_id)):
+        return denied
     action = str(value.get("action") or "")
     chat_id = str(item.get("chat_id") or "")
     delivery = get_delivery()
@@ -620,14 +642,14 @@ async def handle_card_async(item: dict[str, Any]) -> dict[str, Any]:
         approve = bool(value.get("approve"))
         with Session(engine) as session:
             conv = session.get(Conversation, conversation_id)
-            if not conv:
-                return {"toast": {"type": "error", "content": "会话不存在"}}
-            emit = await _emit_to_feishu(chat_id or conv.external_chat_id or "", conv.id)
-            if not message_id:
-                pending = find_pending_confirm(session, conv.id)
-                if not pending:
-                    return {"toast": {"type": "info", "content": "没有待确认操作。"}}
-                message_id = pending.id
+            pending = session.get(Message, message_id) if message_id else None
+            if (not conv or conv.source != "feishu" or conv.user_id != DEMO_USER
+                    or conv.external_chat_id != chat_id or chat_id.startswith("archived:")
+                    or conv.external_open_id != open_id or not pending
+                    or pending.conversation_id != conv.id or pending.role != "assistant"
+                    or not any(a.get("type") == "confirm_required" for a in pending.actions or [])):
+                return denied
+            emit = await _emit_to_feishu(chat_id, conv.id)
             result = await respond_conversation_impl(
                 session, conv, approve=approve, message_id=message_id, emit=emit
             )
@@ -650,11 +672,17 @@ async def handle_card_async(item: dict[str, Any]) -> dict[str, Any]:
         approve = bool(value.get("approve"))
         with Session(engine) as session:
             prop = session.get(TaskProposal, proposal_id)
-            if not prop:
-                return {"toast": {"type": "error", "content": "提案不存在"}}
+            if not prop or prop.status != "pending" or chat_id != get_settings().feishu_default_chat_id:
+                return denied
+            project = session.get(Project, prop.project_id) if prop.project_id else None
+            if prop.project_id and (not project or project.deleted_at or project.user_id != DEMO_USER):
+                return denied
             if not approve:
-                prop.status = "dismissed"
-                session.add(prop)
+                changed = session.execute(update(TaskProposal).where(
+                    TaskProposal.id == proposal_id, TaskProposal.status == "pending"
+                ).values(status="dismissed"))
+                if changed.rowcount != 1:
+                    return denied
                 session.commit()
                 return {"toast": {"type": "info", "content": "已稍后处理"}, "card": result_card(title="已稍后", body=prop.message)}
             # 批准：走 personal_agent approve_proposal 逻辑
@@ -679,7 +707,9 @@ async def handle_card_async(item: dict[str, Any]) -> dict[str, Any]:
             text, _detail = await _execute_supervisor_tool(
                 "approve_proposal", {"proposal_id": proposal_id}, session, conv
             )
-            delivery.text(chat_id or conv.external_chat_id or "", text)
+            if _detail.get("proposalId") != proposal_id:
+                return denied
+            delivery.text(chat_id, text)
             return {
                 "toast": {"type": "success", "content": "已批准提案"},
                 "card": result_card(title="提案已批准", body=text),
@@ -703,6 +733,8 @@ def handle_message_event_sync(data, bot_open_id: str | None = None) -> None:
         open_id = ""
         if ev.sender and ev.sender.sender_id:
             open_id = ev.sender.sender_id.open_id or ""
+        if not _allowed_sender(open_id) or is_bot_sender(ev):
+            return
         chat_id = message.chat_id
         chat_type = getattr(message, "chat_type", None) or "p2p"
         mentioned = message_mentions_bot(message, bot_open_id)
@@ -747,7 +779,11 @@ def handle_card_event_sync(data) -> dict[str, Any]:
         remote_id = getattr(getattr(data, "header", None), "event_id", None)
         event_id = _persist_ingress(item, remote_id, 1)
         fut = asyncio.run_coroutine_threadsafe(_route_ingress(event_id, wait_for_result=True), loop)
-        result = fut.result(timeout=120)
+        try:
+            result = fut.result(timeout=1.5)
+        except TimeoutError:
+            # The durable receipt and shielded task continue after the SDK callback.
+            return {"toast": {"type": "info", "content": "已接收，正在处理。"}}
         # 转成 SDK 响应结构（dict 即可，handler 里再包）
         return result if isinstance(result, dict) else {"toast": {"type": "info", "content": "ok"}}
     except Exception:  # noqa: BLE001

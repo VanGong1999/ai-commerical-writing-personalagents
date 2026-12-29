@@ -449,7 +449,9 @@ def test_card_returns_ack_only_when_durable_reply_exists(db, monkeypatch):
         conv, pending = approval_fixture(s)
         s.add(Message(conversation_id=conv.id, role="user", content=TEXT * 900))
         s.commit()
-        item = {"chat_id": "callback-origin", "value": {"action":"confirm", "approve":True,
+        conv.external_open_id = "owner"
+        s.commit()
+        item = {"chat_id": "own-chat", "open_id": "owner", "value": {"action":"confirm", "approve":True,
                 "conversation_id":conv.id, "message_id":pending.id}}
     result = asyncio.run(handler.handle_card_async(item))
     part, = parts(db)
@@ -543,3 +545,43 @@ def test_web_approval_uses_original_delivery_after_rebinding(db, origin):
         assert result["ok"] and "mention_only" in result["reply"]
         assert result["feishuReplyHandled"]
     assert [p.chat_id for p in parts(db)] == ([origin] if origin else [])
+
+
+@pytest.mark.parametrize("change", ["chat", "false", "missing", "sender"])
+def test_card_rejects_ambiguous_or_foreign_authorization(db, monkeypatch, change):
+    from pathlib import Path
+    from unittest.mock import AsyncMock
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "feishu"))
+    import handler
+    monkeypatch.setattr(handler, "engine", db)
+    monkeypatch.setattr(handler, "get_delivery", Mock())
+    approve = AsyncMock(return_value={"ok": True})
+    monkeypatch.setattr(handler, "respond_conversation_impl", approve)
+    with Session(db) as s:
+        conv, pending = approval_fixture(s)
+        conv.external_open_id = "owner"
+        s.commit()
+        item = {"chat_id": "own-chat", "open_id": "owner", "value": {
+            "action": "confirm", "approve": True, "conversation_id": conv.id, "message_id": pending.id}}
+    if change == "chat":
+        item["chat_id"] = "other"
+    elif change == "false":
+        item["value"]["approve"] = "false"
+    elif change == "missing":
+        del item["value"]["message_id"]
+    else:
+        item["open_id"] = "other"
+    result = asyncio.run(handler.handle_card_async(item))
+    approve.assert_not_awaited()
+    assert result["toast"]["type"] == "error"
+
+
+def test_scoped_notice_cannot_fall_back_to_other_chat(db):
+    with Session(db) as s:
+        feishu_notify.upsert_delivery_bind(s, conversation_id="c", chat_id="own-chat")
+        assert feishu_notify.resolve_announce_chat_id(s, "c") == "own-chat"
+        assert feishu_notify.resolve_announce_chat_id(s, "unbound") is None
+        conv = s.get(Conversation, "c")
+        conv.external_chat_id = "archived:c:own-chat"
+        s.commit()
+        assert feishu_notify.resolve_announce_chat_id(s, "c") is None

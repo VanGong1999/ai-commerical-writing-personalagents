@@ -83,6 +83,8 @@ class Settings(BaseSettings):
     # 飞书（WebSocket 长连接）。secret 只放 .env，不入库、不硬编码。
     feishu_app_id: str = ""
     feishu_app_secret: str = ""
+    feishu_bot_open_id: str = ""
+    feishu_allowed_open_ids: str = ""
     # group: mention=群聊需 @bot；always=群聊任意消息都响应
     feishu_group_policy: str = "mention"
     # 主动推送默认目标（open chat_id）；空则用最近一次飞书会话绑定

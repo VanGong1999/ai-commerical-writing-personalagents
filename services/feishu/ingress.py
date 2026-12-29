@@ -32,7 +32,7 @@ def message_mentions_bot(message: Any, bot_open_id: str | None = None) -> bool:
     mentions = getattr(message, "mentions", None) or []
     if not mentions:
         content = getattr(message, "content", "") or ""
-        if "@_user_" in content:
+        if not bot_open_id and "@_user_" in content:
             return True
         return False
     for m in mentions:
@@ -99,6 +99,7 @@ def help_text() -> str:
     return (
         "写作漫剧 AI 同事（飞书）\n"
         "• 直接发自然语言指挥写作；可用 @同事名 或「同事名：」指定 Bot\n"
+        "• /timers — 查看当前会话提醒和下次运行时间\n"
         "• /status — 当前会话与待确认\n"
         "• /reset — 重置本 chat 会话（不清项目记忆）\n"
         "• /project — 查看或绑定项目：/project list | /project <id或标题>\n"
