@@ -56,3 +56,25 @@ def test_names_and_schema_discovery(space):
                             ("把稿件退回上个版本", "rollback_artifact"), ("schedule_task", "schedule_task")):
         _, info = asyncio.run(_execute_supervisor_tool("tool_search", {"query": query}, session, conv))
         assert info["load"][0] == expected
+
+
+def test_first_request_fits_default_window_and_restores_deferred_bot_tools(space):
+    from app.bot_runtime import initial_tools_for_bot
+    from app.personal_agent.catalog import CORE_SUPERVISOR_TOOLS
+    from app.personal_agent.confirmations.discovery import append_discovered
+    from llm_gateway.budget import request_tokens
+
+    session, conv, bot = space
+    bot.id = "chief"
+    bot.is_system = True
+    conv.source = "feishu"
+    prompt, _ = build_bot_system_prompt(session, bot, conv)
+    base = initial_tools_for_bot(bot, CORE_SUPERVISOR_TOOLS)
+    data = {"model":"deepseek-flash", "tools":base, "messages":[{"role":"system","content":prompt},
+            {"role":"user","content":"请安排下周的工作"}], "max_tokens":8192}
+    assert request_tokens(data) + 4096 < 32768 - 8192 - 1024
+    assert "skill_save" not in [item["function"]["name"] for item in base]
+    expanded = append_discovered(bot, base, tools_for_bot(bot, SUPERVISOR_TOOLS_ALL),
+                                 {"skill_save","read","bot_create"}, [])
+    assert expanded[:len(base)] == base
+    assert {item["function"]["name"] for item in expanded[len(base):]} == {"skill_save", "read"}

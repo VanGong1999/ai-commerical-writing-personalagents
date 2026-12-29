@@ -591,6 +591,20 @@ def tools_for_bot(bot: Bot, core_tools: list[dict[str, Any]]) -> list[dict[str, 
     return filter_tool_definitions(bot, core_tools, BOT_EXTRA_TOOLS)
 
 
+def initial_tools_for_bot(bot, core_tools):
+    """Keep an affordable first request. Tool search can load every authorized definition."""
+    menu = tools_for_bot(bot, core_tools)
+    primary = {
+        "tool_search", "search_agents", "search_knowledge", "record_writing_feedback",
+        "list_projects", "get_project", "plan", "run_agent", "create_fleet", "start_async_task",
+        "check_async_task", "list_async_tasks", "read_memory", "list_schedules", "follow_up",
+        "schedule_task", "manage_schedule", "skill_list", "skill_run", "ask_bot", "restate_intent",
+    }
+    if len(menu) <= len(primary):
+        return menu
+    return [tool for tool in menu if tool["function"]["name"] in primary]
+
+
 def _resolve_bot_ref(session: Session, bot_id: str | None, bot_name: str | None) -> Bot | None:
     if bot_id:
         return get_bot(session, bot_id)
@@ -1333,7 +1347,8 @@ async def _run_bot_turn_impl(
     except pa.ContextSourceUnavailable as exc:
         await emit_and_log("error", {"message": str(exc), "code": "context_source_unavailable"})
         return str(exc)
-    base_tools = tools_for_bot(bot, pa.CORE_SUPERVISOR_TOOLS)
+    base_tools = initial_tools_for_bot(bot, pa.CORE_SUPERVISOR_TOOLS)
+    available_tools = tools_for_bot(bot, pa.SUPERVISOR_TOOLS_ALL)
     read_project_query = (
         bot.id == CHIEF_BOT_ID and conv.kind == "dm"
         and not (skip_inbox or discussion_prompt or discussion_id)
@@ -1347,7 +1362,7 @@ async def _run_bot_turn_impl(
 
     def _active_tools() -> list[dict[str, Any]]:
         from .personal_agent.confirmations.discovery import append_discovered
-        return append_discovered(bot,base_tools,pa.SUPERVISOR_TOOLS_ALL,loaded_extra,loaded_extra_order)
+        return append_discovered(bot,base_tools,available_tools,loaded_extra,loaded_extra_order)
 
     history_scope = {} if bot.is_system else {"ordinary_bot_id":bot.id}
     turn_limit=min(MAX_TURNS,getattr(get_settings(),'personal_agent_max_turns',MAX_TURNS))
@@ -1487,7 +1502,7 @@ async def _run_bot_turn_impl(
                 tool_calls = pa._extract_dsml_tool_calls(content)
             if discussion_prompt and tool_calls:
                 raise IncompleteAgentOutput("讨论岗位不能派单")
-            validate_tool_batch(tool_calls, pa.SUPERVISOR_TOOLS_ALL + base_tools)
+            validate_tool_batch(tool_calls, pa.SUPERVISOR_TOOLS_ALL + available_tools)
         except (IncompleteAgentOutput, HTTPException) as exc:
             await emit_and_log("error", {"message": str(exc), "code": "incomplete_model_output",
                 **({"validation":exc.validation} if getattr(exc,"validation",None) else {})})

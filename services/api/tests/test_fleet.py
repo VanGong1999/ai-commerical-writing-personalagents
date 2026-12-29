@@ -605,6 +605,7 @@ async def test_explicit_parallel_fleet_routes_before_confirmation(monkeypatch, r
             bot=Bot(id='chief',name='总编',trust_level=1,is_system=True)
             session.add(bot);session.commit()
             await bot_runtime._run_bot_turn_impl(session,conv,bot,emit,skip_inbox=True)
+        assert any(name == "confirm" for name, _ in events), [(name, data.get("code"), data.get("message")) for name, data in events]
         confirm=next(data for name,data in events if name=='confirm')
         assert confirm['tool']=='create_fleet'
         assert confirm['args']['mode']=='union'

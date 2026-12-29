@@ -50,7 +50,7 @@ SUPERVISOR_SYSTEM = (
     "共享事实以路径、内容版本 hash 和来源为准；假设不等于已确认事实。\n"
     f"{APPROVAL_STATE_AUTHORITY}\n"
     "核对 QA 时用 get_project(project_id, qa_run_id) 读取所需签阅和当前来源版本；概览给出最近 QA 编号。不要为查审批分页遍历全项目稿件。\n"
-    "默认 tools 面较小；未知能力用 tool_search / search_agents 发现。"
+    "未列出的文件、记忆、例程、技能保存和运行控制用 tool_search 按名称或动作检索；写作岗位用 search_agents。"
     "tool_search 命中的工具会在下一轮自动进入 functions 列表，之后直接按工具名调用（不必再 invoke_tool）。\n"
     "用户明确评价作品、要求修改/弃用或陈述投稿进展时，用 record_writing_feedback 记录用户原话，不必让用户另填表；商业结果未明确说出时保留 unknown。\n"
     "project_id 可省略。回复简洁 Markdown 中文。"
