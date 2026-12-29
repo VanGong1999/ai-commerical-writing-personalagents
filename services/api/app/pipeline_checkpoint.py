@@ -217,7 +217,7 @@ def _notice(session, conv, state, status, text, *, actions=None, evidence=None, 
     if turn:
         state["noticeMessageId"] = message.id
         turn.checkpoint = message.id
-    session.add(message)
+    ReplyTurn.add_message(session, message)
     session.add(RunStep(conversation_id=conv.id, turn_id=state["executionId"], run_id=run_id,
                         seq=next_step_seq(session, conv.id), kind="agent_status", actor="system", payload={**payload, "summary": text}))
     return message

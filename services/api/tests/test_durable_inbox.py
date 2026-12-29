@@ -591,3 +591,19 @@ def test_feishu_admission_rolls_back_claim_and_routing_together(database, monkey
         assert s.get(AgentEvent, eid).status == "done"
         admitted = s.exec(select(AgentEvent).where(AgentEvent.source == "feishu")).one()
         assert admitted.dedupe_key == "om_crash" and admitted.reply_delivery["chat"] == "oc_crash"
+
+
+def test_sdk_message_ack_requires_durable_receipt(monkeypatch):
+    from unittest.mock import Mock
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "feishu"))
+    import handler
+    monkeypatch.setattr(handler, "_allowed_sender", lambda _: True)
+    event = SimpleNamespace(sender=SimpleNamespace(sender_id=SimpleNamespace(open_id="ou"), sender_type="user"),
+                            message=SimpleNamespace(message_id="om_event", chat_id="oc", content='{"text":"hello"}'))
+    monkeypatch.setattr(handler, "_persist_ingress", Mock(side_effect=RuntimeError("database unavailable")))
+    with pytest.raises(RuntimeError, match="database unavailable"):
+        handler.handle_message_event_sync(SimpleNamespace(event=event))
+    monkeypatch.setattr(handler, "_persist_ingress", Mock(return_value="durable"))
+    monkeypatch.setattr(handler, "enqueue_message", Mock(side_effect=RuntimeError("queue unavailable")))
+    handler.handle_message_event_sync(SimpleNamespace(event=event))
+    handler.enqueue_message.assert_called_once()

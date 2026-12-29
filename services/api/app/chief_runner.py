@@ -5,7 +5,6 @@ Web /chat 与飞书 _run_chat 共用，避免重复 drain 逻辑。
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from typing import Any, Awaitable, Callable
 
@@ -126,24 +125,4 @@ async def pump_one(session: Session, conversation_id: str) -> dict[str, Any]:
     if not conv:
         return {"ok": False, "error": "not_found"}
 
-    # 飞书进度：安静模式，不逐条 tool_call
-    async def _quiet_emit(event: str, data: dict[str, Any]) -> None:
-        if conv.source != "feishu":
-            return
-        if event == "confirm":
-            try:
-                from .feishu_notify import send_text
-
-                msg = str(data.get("message") or "需要确认")
-                active = ReplyTurn.current(session, conv.id)
-                target = active.target if active and not active.conflict else None
-                if target:
-                    await asyncio.to_thread(send_text, target, f"⏳ {msg}")
-            except Exception:  # noqa: BLE001
-                pass
-
-    return await run_conversation_turns(
-        session,
-        conversation_id,
-        emit=_quiet_emit if conv.source == "feishu" else None,
-    )
+    return await run_conversation_turns(session, conversation_id)

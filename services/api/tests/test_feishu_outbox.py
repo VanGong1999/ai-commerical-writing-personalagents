@@ -585,3 +585,35 @@ def test_scoped_notice_cannot_fall_back_to_other_chat(db):
         conv.external_chat_id = "archived:c:own-chat"
         s.commit()
         assert feishu_notify.resolve_announce_chat_id(s, "c") is None
+
+
+@pytest.mark.parametrize("stale", ["", "resolved", "rebound"])
+def test_confirmation_card_commits_with_message_and_rechecks_before_send(db, stale):
+    import json
+    with Session(db) as s:
+        conv = s.get(Conversation, "c")
+        turn = box.ReplyTurn.open(s, conv)
+        s.info["feishu_reply_turn"] = turn
+        row = pa._append_message(s, "c", "assistant", "是否继续？", final_reply=True, actions=[
+            {"type": "confirm_required", "tool": "pipeline_stage_ack", "stageName": "第一步",
+             "args": {"secret": "not-for-card"}}])
+        s.commit()
+        assert not parts(db)
+        turn.finish(s, conv, row.content, [])
+        s.commit()
+        if stale == "resolved":
+            row.actions = [{"type": "confirm_completed"}]
+        elif stale == "rebound":
+            conv.external_chat_id = "elsewhere"
+        s.commit()
+        mid = row.id
+    part, = parts(db)
+    assert part.msg_type == "interactive" and part.chat_id == "own-chat"
+    assert part.message_id == mid and "not-for-card" not in part.body
+    buttons = json.loads(part.body)["elements"][-1]["actions"]
+    assert [b["value"] for b in buttons] == [dict(action="confirm", approve=answer,
+        conversation_id="c", message_id=mid) for answer in (True, False)]
+    transport = Mock(return_value="om_card")
+    box.deliver_one(db, transport=transport)
+    assert transport.call_count == (0 if stale else 1)
+    assert parts(db)[0].status == ("blocked" if stale else "delivered")

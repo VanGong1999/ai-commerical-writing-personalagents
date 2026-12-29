@@ -627,7 +627,7 @@ def _append_message(
     if turn and final_reply:
         turn.stage(session, row)
         return row
-    session.add(row)
+    ReplyTurn.add_message(session, row)
     session.commit()
     session.refresh(row)
     return row

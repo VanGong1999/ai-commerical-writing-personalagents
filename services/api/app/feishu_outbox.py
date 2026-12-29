@@ -9,6 +9,7 @@ from sqlalchemy import case, exists, func, or_, update
 from sqlalchemy.orm import aliased
 from sqlmodel import Session, select
 
+from .feishu_cards import confirm_card, confirmation_detail
 from .feishu_markdown import looks_like_markdown, md_cards
 from .models import Conversation, FeishuDeliveryBind, FeishuReplyPart as Part, Message, utcnow
 
@@ -67,6 +68,20 @@ def enqueue(session, message, target, *, conflict=False):
                          detail="来源会话目标冲突，请人工核对" if conflict else ""))
 
 
+def confirmation_uuid(mid):
+    return str(uuid5(NAMESPACE_URL, f"feishu-confirm/{mid}"))
+
+
+def active_confirmation(session, part):
+    conv = session.get(Conversation, part.conversation_id)
+    msg = session.get(Message, part.message_id)
+    return (conv and conv.source == "feishu" and conv.external_chat_id == part.chat_id
+            and part.chat_id and not part.chat_id.startswith("archived:")
+            and msg and msg.conversation_id == conv.id and msg.role == "assistant"
+            and msg.reply_delivery == {"channel": "feishu", "chat": part.chat_id}
+            and any(a.get("type") == "confirm_required" for a in msg.actions))
+
+
 def claim(session, now, *, message_id=None):
     prior = aliased(Part)
     earlier = exists().where(prior.message_id == Part.message_id, prior.position < Part.position,
@@ -86,6 +101,12 @@ def claim(session, now, *, message_id=None):
         session.commit()
         return None
     part = session.get(Part, row, populate_existing=True)
+    if part.id == confirmation_uuid(part.message_id) and not active_confirmation(session, part):
+        part.status = "blocked"
+        part.detail = "审批已结束或原会话发生变化"
+        part.lease = None
+        session.commit()
+        return None
     if part.attempts >= MAX_ATTEMPTS or now.replace(tzinfo=None) - part.first_attempt.replace(tzinfo=None) >= SAFE_WINDOW:
         part.status = "uncertain" if part.ambiguous else "failed"
         part.detail = "已达到自动重试上限或 UUID 有效时限"
@@ -168,6 +189,7 @@ def retry(session, conv: Conversation, message: Message):
 class ReplyTurn:
     """Keep the currently selected assistant row outside unrelated ORM commits."""
     def __init__(self, conv, target=None, *, conflict=False):
+        self.source = conv.source
         self.target = target
         self.conflict = conflict
         self.cid = conv.id
@@ -198,10 +220,28 @@ class ReplyTurn:
 
     @classmethod
     def bind_confirmation(cls, session, message):
-        if any(action.get("type") == "confirm_required" for action in message.actions):
+        action = next((a for a in message.actions if a.get("type") == "confirm_required"), None)
+        if action:
             turn = cls.current(session, message.conversation_id)
             channel, chat = turn.route if turn else ("local", None)
             message.reply_delivery = {"channel": channel, "chat": chat}
+
+    @classmethod
+    def add_message(cls, session, message):
+        session.add(message)
+        route = message.reply_delivery or {}
+        if route.get("channel") != "feishu" or not route.get("chat"):
+            return
+        turn = cls.current(session, message.conversation_id)
+        action = next((a for a in message.actions if a.get("type") == "confirm_required"), None)
+        if turn and turn.source == "feishu" and action:
+            turn.confirm = True
+            body = confirm_card(conversation_id=turn.cid, message_id=message.id, title="需要确认",
+                                detail=confirmation_detail(message, action))
+            session.add(Part(id=confirmation_uuid(message.id), message_id=message.id,
+                             conversation_id=turn.cid, position=0, chat_id=route["chat"],
+                             msg_type="interactive", body=json.dumps(body, ensure_ascii=False),
+                             status="pending"))
 
     @classmethod
     def for_confirmation(cls, conv, message):
@@ -228,12 +268,13 @@ class ReplyTurn:
             self.noops.append(row)
             return
         if self.row:
-            session.add(self.row)
+            self.add_message(session, self.row)
             session.commit()
         self.row = row
 
     def finish(self, session, conv, reply, events):
-        session.add_all(self.staged())
+        for row in self.staged():
+            self.add_message(session, row)
         if not reply or reply.strip().upper() in {"", "NOOP", "[NOOP]"} or self.confirm:
             return
         if events and all((e.payload or {}).get("quiet_policy") in {"digest", "silent", "defer"} for e in events):

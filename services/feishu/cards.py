@@ -7,54 +7,7 @@ from typing import Any
 from app.feishu_markdown import md_card, md_cards, markdown_to_lark_md
 
 
-def confirm_card(
-    *,
-    conversation_id: str,
-    message_id: str,
-    title: str,
-    detail: str = "",
-) -> dict[str, Any]:
-    elements: list[dict[str, Any]] = [
-        {
-            "tag": "div",
-            "text": {"tag": "lark_md", "content": markdown_to_lark_md(detail or title)},
-        },
-        {
-            "tag": "action",
-            "actions": [
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "批准"},
-                    "type": "primary",
-                    "value": {
-                        "action": "confirm",
-                        "approve": True,
-                        "conversation_id": conversation_id,
-                        "message_id": message_id,
-                    },
-                },
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "拒绝"},
-                    "type": "danger",
-                    "value": {
-                        "action": "confirm",
-                        "approve": False,
-                        "conversation_id": conversation_id,
-                        "message_id": message_id,
-                    },
-                },
-            ],
-        },
-    ]
-    return {
-        "config": {"wide_screen_mode": True},
-        "header": {
-            "title": {"tag": "plain_text", "content": title or "需要确认"},
-            "template": "orange",
-        },
-        "elements": elements,
-    }
+from app.feishu_cards import confirm_card as confirm_card
 
 
 def proposal_card(

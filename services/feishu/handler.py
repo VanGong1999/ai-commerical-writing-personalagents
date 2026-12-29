@@ -292,9 +292,12 @@ def _start_runtime() -> asyncio.AbstractEventLoop:
                             query = select(AgentEvent.id).where(_ingress_due())
                             if len(_approval_tasks) >= _MAX_APPROVAL_TASKS:
                                 query = query.where(AgentEvent.source != "feishu_approval")
-                            due = session.exec(query.order_by(AgentEvent.priority, AgentEvent.created_at).limit(1)).first()
-                        if due:
-                            await _route_ingress(due)
+                            due = session.exec(query.order_by(AgentEvent.priority, AgentEvent.created_at).limit(16)).all()
+                        for event_id in due:
+                            try:
+                                await _route_ingress(event_id)
+                            except Exception:
+                                logger.exception("failed to replay ingress %s", event_id)
                     except Exception:
                         logger.exception("durable ingress dispatch failed")
                 try:
@@ -366,7 +369,7 @@ async def _emit_to_feishu(chat_id: str, conversation_id: str):
     async def emit(event: str, data: dict[str, Any]) -> None:
         # Terminal error text may itself be the final durable reply. Keep it
         # off the callback card's progress channel just like the done body.
-        if event == "error":
+        if event in {"error", "confirm"}:
             return
         payload = dict(data)
         payload.setdefault("conversationId", conversation_id)
@@ -791,22 +794,27 @@ def handle_message_event_sync(data, bot_open_id: str | None = None) -> None:
         mentioned = message_mentions_bot(message, bot_open_id)
         # 单聊用户消息高优先级，可打断 routine 排队
         prio = 0 if str(chat_type).lower() in {"p2p", "private", "dm"} else 1
-        event_id = _persist_ingress(
-            {
-                "kind": "message",
-                "open_id": open_id,
-                "chat_id": chat_id,
-                "chat_type": chat_type,
-                "text": text,
-                "mentioned": mentioned,
-                "is_bot": is_bot_sender(ev),
-            },
-            getattr(message, "message_id", None) or getattr(getattr(data, "header", None), "event_id", None),
-            priority=prio,
-        )
+    except Exception:
+        logger.exception("invalid Feishu message")
+        return
+    # Let the SDK return a failure response when the receipt could not be stored.
+    event_id = _persist_ingress(
+        {
+            "kind": "message",
+            "open_id": open_id,
+            "chat_id": chat_id,
+            "chat_type": chat_type,
+            "text": text,
+            "mentioned": mentioned,
+            "is_bot": is_bot_sender(ev),
+        },
+        getattr(message, "message_id", None) or getattr(getattr(data, "header", None), "event_id", None),
+        priority=prio,
+    )
+    try:
         enqueue_message({"kind": "ingress", "id": event_id}, priority=prio)
     except Exception:  # noqa: BLE001
-        logger.exception("handle_message_event_sync failed")
+        logger.exception("ingress persisted, recovery scan will retry dispatch")
 
 
 def handle_card_event_sync(data) -> dict[str, Any]:
