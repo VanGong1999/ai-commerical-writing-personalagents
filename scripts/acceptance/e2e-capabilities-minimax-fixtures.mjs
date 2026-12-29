@@ -102,6 +102,8 @@ write_memory 将项目记忆“护士林月”保存为“她保留一张错日�
 scratchpad 暂记便笺“下轮核对签发时间”，仅作草稿。
 create_project 建立一个名为《错日回执》的漫剧项目。
 schedule_task 每周一上午九点安排“复盘本周写作”任务，cron 为 0 9 * * 1。
+list_schedules 列出本会话已设置的定时提醒，显示任务编号和下次触发时间。
+manage_schedule 已核对编号，请暂停定时提醒 task_id 为 alarm-42 的任务，保留原定时规则。
 crawl_hotspots 抓取今天的短剧平台热点榜。
 navigate 在工作台跳转到 /projects 页面。
 plan 拆解“交付第一集可拍剧本”目标，列出工作计划。

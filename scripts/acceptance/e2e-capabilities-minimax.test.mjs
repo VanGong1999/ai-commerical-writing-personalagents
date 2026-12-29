@@ -7,7 +7,7 @@ import {TOOL_CATALOG} from '../../services/agent-worker/src/toolCatalog.js';
 import {intents} from './e2e-capabilities-minimax-fixtures.mjs';
 test('all distinct surface cases have authentic schemas and editorial requests',()=>{
   const rows=manifest();
-  for(const [phase,n] of Object.entries({agent:148,skill:137,worker:TOOL_CATALOG.length,personal:51}))assert.equal(rows.filter(r=>r.phase===phase).length,n);
+  for(const [phase,n] of Object.entries({agent:148,skill:137,worker:TOOL_CATALOG.length,personal:53}))assert.equal(rows.filter(r=>r.phase===phase).length,n);
   for(const r of rows.filter(r=>r.spec.schema)){
     assert.ok(intents[r.id], r.key+' has no editorial request');
     const names=candidates(r,rows).map(s=>s.function.name);
