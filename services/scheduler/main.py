@@ -91,6 +91,7 @@ def _claim_schedule(session: Session, task: ScheduledTask, now: datetime) -> str
         .where(
             ScheduledTask.id == task.id,
             ScheduledTask.enabled == True,  # noqa: E712
+            ScheduledTask.cron_or_interval == task.cron_or_interval,
             ScheduledTask.next_run_at == task.next_run_at,
             ScheduledTask.last_run_at == task.last_run_at,
         )
@@ -307,152 +308,166 @@ def tick() -> None:
     settings = get_settings()
     now = utcnow()
     with Session(engine) as session:
-        tasks = list(session.exec(select(ScheduledTask).where(ScheduledTask.enabled == True)))  # noqa: E712
-        for task in tasks:
-            trigger_type = getattr(task, "trigger_type", "schedule") or "schedule"
-            if trigger_type == "event":
-                try:
-                    _dispatch_event_routine(session, task, now)
-                except Exception:  # noqa: BLE001
-                    logger.exception("event routine dispatch failed for %s", task.id)
-                continue
+        ids = session.exec(select(ScheduledTask.id).where(ScheduledTask.enabled == True)).all()  # noqa: E712
+    for task_id in ids:
+        try:
+            with Session(engine) as session:
+                task = session.get(ScheduledTask, task_id)
+                if task and task.enabled:
+                    _dispatch_schedule(session, task, now, settings)
+        except Exception:  # noqa: BLE001
+            logger.exception("schedule dispatch failed for %s", task_id)
+
+
+def _dispatch_schedule(session, task, now, settings):
+    trigger_type = getattr(task, "trigger_type", "schedule") or "schedule"
+    if trigger_type == "event":
+        _dispatch_event_routine(session, task, now)
+        return
+    if not isinstance(task.payload_template, dict):
+        logger.warning("disabling schedule with invalid payload %s", task.id)
+        task.enabled = False
+        session.commit()
+        return
+    try:
+        validate_schedule(task.cron_or_interval)
+    except ValueError:
+        logger.warning("disabling invalid schedule %s", task.id)
+        task.enabled = False
+        session.add(task)
+        session.commit()
+        return
+    if not _is_due(task, now):
+        return
+    occurrence = _claim_schedule(session, task, now)
+    if occurrence is None:
+        return
+    logger.info("scheduler enqueue from %s occurrence %s", task.id, occurrence)
+    tpl = dict(task.payload_template or {})
+    if (task.owner_scope == "assistant" and not task.bot_id
+            and (tpl.get("conversation_id") or tpl.get("delivery") or tpl.get("type") == "assistant.follow_up")):
+        from app.models import Conversation, Project
+        from app.personal_agent.timers import matches_conversation
+
+        conv = session.get(Conversation, tpl.get("conversation_id")) if tpl.get("conversation_id") else None
+        project = session.get(Project, conv.project_id) if conv and conv.project_id else None
+        if not matches_conversation(task, conv) or (conv.project_id and (
+                not project or project.deleted_at or project.user_id != conv.user_id)):
+            logger.warning("disabling detached assistant schedule %s", task.id)
+            task.enabled = False
+            session.commit()
+            return
+    job_type = scheduled_job_type(task.id, tpl.get("type"))
+    if "type" not in tpl:
+        tpl["type"] = job_type
+
+    if task.id == "mem.dreams.nightly" or tpl.get("agentId") == "mem.dreams":
+        from app.routers.memory_ext import propose_dream
+        from app.schemas import DreamCreateIn
+
+        options = tpl.get("input") or {}
+        project_id = tpl.get("projectId") or tpl.get("project_id") or options.get("projectId") or options.get("project_id")
+        if project_id:
             try:
-                validate_schedule(task.cron_or_interval)
-            except ValueError:
-                logger.warning("disabling invalid schedule %s", task.id)
-                task.enabled = False
-                session.add(task)
-                session.commit()
-                continue
-            if not _is_due(task, now):
-                continue
-            occurrence = _claim_schedule(session, task, now)
-            if occurrence is None:
-                continue
-            logger.info("scheduler enqueue from %s occurrence %s", task.id, occurrence)
-            tpl = dict(task.payload_template or {})
-            job_type = scheduled_job_type(task.id, tpl.get("type"))
-            if "type" not in tpl:
-                tpl["type"] = job_type
+                propose_dream(session, DreamCreateIn.model_validate({**options, "projectId": project_id}),
+                              created_by="scheduler")
+            except Exception:
+                session.rollback()
+                logger.exception("Dream proposal failed for %s", task.id)
+        else:
+            logger.warning("Dream scan requires a project for %s", task.id)
+            session.commit()
+        return
 
-            if task.id == "mem.dreams.nightly" or tpl.get("agentId") == "mem.dreams":
-                from app.routers.memory_ext import propose_dream
-                from app.schemas import DreamCreateIn
-
-                options = tpl.get("input") or {}
-                project_id = tpl.get("projectId") or tpl.get("project_id") or options.get("projectId") or options.get("project_id")
-                if project_id:
-                    try:
-                        propose_dream(session, DreamCreateIn.model_validate({**options, "projectId": project_id}),
-                                      created_by="scheduler")
-                    except Exception:
-                        session.rollback()
-                        logger.exception("Dream proposal failed for %s", task.id)
-                else:
-                    logger.warning("Dream scan requires a project for %s", task.id)
-                    session.commit()
-                continue
-
-            # Bot 例程：投到该 Bot 的干净 routine 会话
-            bot_id = getattr(task, "bot_id", None) or tpl.get("bot_id")
-            if bot_id or job_type == "bot.routine":
-                if not _in_active_window(task, now):
-                    session.add(task)
-                    session.commit()
-                    logger.info("bot routine %s skipped (outside active_window)", task.id)
-                    continue
-                try:
-                    _enqueue_bot_routine(session, task, now, schedule_occurrence=occurrence)
-                except Exception:  # noqa: BLE001
-                    session.rollback()
-                    logger.exception("bot routine enqueue failed for %s", task.id)
-                    continue
-                session.add(task)
-                session.commit()
-                continue
-
-            if job_type == COLLEAGUE_SCAN:
-                n = run_colleague_scan(session, limit=8)
-                session.add(task)
-                session.commit()
-                logger.info("colleague scan wrote %s proposals", n)
-                if n > 0:
-                    # LLM 重排优先级交给 job-worker（scheduler 不直接调 LLM）
-                    pjob = Job(
-                        type="gap_scan.prioritize",
-                        payload={},
-                        user_id=settings.demo_user_id,
-                        status="queued",
-                    )
-                    session.add(pjob)
-                    session.commit()
-                    session.refresh(pjob)
-                    enqueue_job(pjob.id, {"type": pjob.type, "payload": pjob.payload})
-                    publish_job_event(pjob.id, {"type": "status", "status": "queued", "jobId": pjob.id})
-                    _announce_new_proposals(session)
-                continue
-
-            # follow_up：写入总编收件箱，不入通用 Job 队列
-            if job_type == "assistant.follow_up":
-                from app.agent_inbox import submit_event
-
-                conv_id = tpl.get("conversation_id")
-                delivery = tpl.get("delivery") if isinstance(tpl.get("delivery"), dict) else None
-                if not conv_id and delivery:
-                    conv_id = delivery.get("conversation_id")
-                if conv_id:
-                    submit_event(
-                        session,
-                        conversation_id=str(conv_id),
-                        source="timer",
-                        dedupe_key=f"timer:{task.id}:{occurrence}",
-                        payload={"note": tpl.get("note") or task.name, "task_id": task.id},
-                    )
-                session.add(task)
-                session.commit()
-                if delivery and delivery.get("channel") == "feishu":
-                    try:
-                        from app.feishu_notify import announce_text
-
-                        announce_text(
-                            session,
-                            f"⏰ 跟进闹钟到点：{tpl.get('note') or task.name}",
-                            conversation_id=delivery.get("conversation_id"),
-                            chat_id=delivery.get("chat_id"),
-                        )
-                    except Exception:  # noqa: BLE001
-                        logger.exception("feishu announce follow_up failed")
-                continue
-
-            job = Job(
-                type=job_type,
-                payload=tpl,
-                user_id=settings.demo_user_id,
-                status="queued",
-                conversation_id=(tpl.get("delivery") or {}).get("conversation_id")
-                if isinstance(tpl.get("delivery"), dict)
-                else None,
-            )
-            session.add(job)
+    # Bot 例程：投到该 Bot 的干净 routine 会话
+    bot_id = getattr(task, "bot_id", None) or tpl.get("bot_id")
+    if bot_id or job_type == "bot.routine":
+        if not _in_active_window(task, now):
             session.add(task)
             session.commit()
-            session.refresh(job)
-            enqueue_job(job.id, {"type": job.type, "payload": job.payload})
-            publish_job_event(job.id, {"type": "status", "status": "queued", "jobId": job.id})
-            # 定时提醒类：立即 announce 到飞书（任务已入队）
-            delivery = tpl.get("delivery") if isinstance(tpl.get("delivery"), dict) else None
-            if delivery and delivery.get("channel") == "feishu":
-                try:
-                    from app.feishu_notify import announce_text
+            logger.info("bot routine %s skipped (outside active_window)", task.id)
+            return
+        try:
+            _enqueue_bot_routine(session, task, now, schedule_occurrence=occurrence)
+        except Exception:  # noqa: BLE001
+            session.rollback()
+            logger.exception("bot routine enqueue failed for %s", task.id)
+            return
+        session.add(task)
+        session.commit()
+        return
 
-                    announce_text(
-                        session,
-                        f"⏰ 定时任务「{task.name}」已触发（{job_type}）。",
-                        conversation_id=delivery.get("conversation_id"),
-                        chat_id=delivery.get("chat_id"),
-                    )
-                except Exception:  # noqa: BLE001
-                    logger.exception("feishu announce scheduled task failed")
+    if job_type == COLLEAGUE_SCAN:
+        n = run_colleague_scan(session, limit=8)
+        session.add(task)
+        session.commit()
+        logger.info("colleague scan wrote %s proposals", n)
+        if n > 0:
+            # LLM 重排优先级交给 job-worker（scheduler 不直接调 LLM）
+            pjob = Job(
+                type="gap_scan.prioritize",
+                payload={},
+                user_id=settings.demo_user_id,
+                status="queued",
+            )
+            session.add(pjob)
+            session.commit()
+            session.refresh(pjob)
+            enqueue_job(pjob.id, {"type": pjob.type, "payload": pjob.payload})
+            publish_job_event(pjob.id, {"type": "status", "status": "queued", "jobId": pjob.id})
+            _announce_new_proposals(session)
+        return
+
+    # follow_up：写入总编收件箱，不入通用 Job 队列
+    if job_type == "assistant.follow_up":
+        from app.agent_inbox import submit_event
+
+        conv_id = tpl.get("conversation_id")
+        delivery = tpl.get("delivery") if isinstance(tpl.get("delivery"), dict) else None
+        if not conv_id and delivery:
+            conv_id = delivery.get("conversation_id")
+        if conv_id:
+            submit_event(
+                session,
+                conversation_id=str(conv_id),
+                source="timer", commit=False,
+                dedupe_key=f"timer:{task.id}:{occurrence}",
+                payload={"note": tpl.get("note") or task.name, "task_id": task.id},
+            )
+        session.add(task)
+        session.commit()
+        # The chief turn owns the final reply and its retryable Feishu outbox.
+        return
+
+    job = Job(
+        type=job_type,
+        payload=tpl,
+        user_id=settings.demo_user_id,
+        status="queued",
+        conversation_id=(tpl.get("delivery") or {}).get("conversation_id")
+        if isinstance(tpl.get("delivery"), dict)
+        else None,
+    )
+    session.add(job)
+    session.add(task)
+    session.commit()
+    session.refresh(job)
+    enqueue_job(job.id, {"type": job.type, "payload": job.payload})
+    publish_job_event(job.id, {"type": "status", "status": "queued", "jobId": job.id})
+    # 定时提醒类：立即 announce 到飞书（任务已入队）
+    delivery = tpl.get("delivery") if isinstance(tpl.get("delivery"), dict) else None
+    if delivery and delivery.get("channel") == "feishu":
+        try:
+            from app.feishu_notify import announce_text
+
+            announce_text(
+                session,
+                f"⏰ 定时任务「{task.name}」已触发（{job_type}）。",
+                conversation_id=delivery.get("conversation_id"),
+                chat_id=delivery.get("chat_id"),
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("feishu announce scheduled task failed")
 
 
 def main() -> None:

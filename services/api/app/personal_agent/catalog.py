@@ -131,13 +131,20 @@ SUPERVISOR_TOOLS_ALL: list[dict[str, Any]] = [
     _tool("write_memory", "把关键设定/决策/学到的东西写入项目记忆（跨会话持久）。覆盖已存在文件须带 expected_hash（来自 read_memory）。", {"project_id": {"type": "string"}, "name": {"type": "string"}, "content": {"type": "string"}, "expected_hash": {"type": "string"}}, ["project_id", "name", "content"]),
     _tool("scratchpad", "读写本会话易失草稿（短时笔记，不清项目记忆）。", {"op": {"type": "string"}, "key": {"type": "string"}, "value": {"type": "string"}}, ["op"]),
     _tool("create_project", "新建写作项目。", {"title": {"type": "string"}, "format": {"type": "string"}}, ["title", "format"]),
-    _tool("schedule_task", "创建定时任务。", {
+    _tool("list_schedules", "查询本会话提醒、闹钟和定时任务，含暂停项。按 next_offset 翻页。", {
+        "offset": {"type":"integer", "minimum":0}}, []),
+    _tool("manage_schedule", "先 list_schedules 核实唯一任务 ID，再暂停、恢复、取消或改期。改期保留启停状态。", {
+        "task_id": {"type":"string"}, "action": {"type":"string", "enum":["pause","resume","cancel","reschedule"]},
+        "cron": {"type":"string", "description":"改期必填，五段北京时间 Cron、间隔或 once:ISO 时间。"},
+    }, ["task_id","action"]),
+    _tool("schedule_task", "创建周期提醒或定时任务。北京时间五段 Cron（每天早八点为 0 8 * * *）或间隔 2h。", {
+        "note": {"type":"string","maxLength":2000,"description":"到点要提醒的原意、对象、限制和汇报要求。"},
         "name": {"type": "string"},
         "cron": {"type": "string"},
         "job_type": {
             "type": "string",
             "enum": sorted(SCHEDULE_TASK_JOB_TYPES),
-            "description": "省略时使用 maintenance.noop（仅验证定时派发）。",
+            "description": "省略即 assistant.follow_up，唤醒总编并回复原会话。maintenance.noop 仅供显式测试。",
         },
     }, ["name", "cron"]),
     _tool("crawl_hotspots", "抓取公开榜单热点（摘要级，合规）。", {}, []),
@@ -149,7 +156,7 @@ SUPERVISOR_TOOLS_ALL: list[dict[str, Any]] = [
     _tool("edit", "精确替换记忆或已授权可写的 /files 挂载片段；挂载修改必须带 read 返回的 expected_hash。", {"path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}, "replace_all": {"type": "boolean"}, "expected_hash": {"type": "string"}}, ["path", "old", "new"]),
     _tool("grep", "只在当前读取权限内正则搜索，有界JSON候选及版本锁定readHint；按nextCursor继续，原文需read核对。最多2000文件，超限缩小path；正则超时是错误，不是无命中。", DISCOVERY_PROPERTIES["grep"], ["pattern"]),
     _tool("find", "在当前读取权限内按glob查找路径，有界JSON；按nextCursor继续。最多2000文件，超限缩小path；发现候选不等于已读原文。", DISCOVERY_PROPERTIES["find"], []),
-    _tool("follow_up", "给自己设一个跟进闹钟（到期后唤醒总编）。", {"when": {"type": "string"}, "note": {"type": "string"}}, ["when", "note"]),
+    _tool("follow_up", "仅一次提醒或跟进。when 用 +30m、+2h、+1d 或带时区的未来 ISO 时间，note 保留原意。", {"when": {"type": "string"}, "note": {"type": "string"}}, ["when", "note"]),
     _tool(
         "agent_status",
         "查询子 Agent / Job 状态（不传 run_id 则列本会话活跃任务）。",
@@ -271,6 +278,9 @@ _CORE_NAMES = {
     "edit",
     "grep",
     "find",
+    "schedule_task",
+    "list_schedules",
+    "manage_schedule",
     "follow_up",
     "agent_status",
     "stop_agent",

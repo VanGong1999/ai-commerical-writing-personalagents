@@ -7,7 +7,7 @@ EVIDENCE={
     'write_memory':('path','hash'),'write':('path','hash'),'edit':('path','hash'),
     'learn_correction':('path','hash'),'run_agent':('run_id',),'subagent_spawn':('run_id',),
     'start_async_task':('task_group_id',),'create_fleet':('fleetId',),
-    'schedule_task':('task_id',),'follow_up':('task_id',),'approve_proposal':('proposalId','runId'),
+    'manage_schedule':('task_id','action'),'schedule_task':('task_id',),'follow_up':('task_id',),'approve_proposal':('proposalId','runId'),
     'create_project':('project',),'bot_create':('created_bot_id',),'bot_update':('updated_bot_id',),
     'save_artifact':('artifact_id','versionAfter'),'rollback_artifact':('artifact_id','versionAfter'),
     'adopt_artifact':('artifact_id','versionAfter'),'start_studio_batch':('taskGroupId','runIds'),

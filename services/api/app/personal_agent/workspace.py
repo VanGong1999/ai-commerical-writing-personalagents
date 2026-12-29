@@ -1,11 +1,7 @@
 """workspace tool capability. Turn ownership and dispatch stay centralized."""
 from __future__ import annotations
-from datetime import datetime
-from typing import Any
-from ..scheduling import initial_run_at, validate_schedule, validate_schedule_job_type
 from ..personal_vfs_discovery import discover
 from ..personal_plan import plan_result
-from ..models import new_id, utcnow
 from .. import vfs as vfs_mod
 from ..routers.assistant import _crawl, _search_distilled
 from .catalog import CHIEF_ID
@@ -23,45 +19,6 @@ async def execute(name,args,session,conv,*,project_id,detail,services: ToolServi
                 detail,
             )
         return "知识库没有直接命中，换个关键词试试。", detail
-
-    if name == "schedule_task":
-        from ..models import ScheduledTask
-        from datetime import datetime, timezone
-        task_name = str(args.get("name") or "定时任务")
-        try:
-            cron = validate_schedule(str(args.get("cron") or "0 * * * *"))
-        except ValueError as exc:
-            detail.update({"error": "invalid_schedule", "message": str(exc)})
-            return f"定时任务时间无效：{exc}", detail
-        try:
-            job_type = validate_schedule_job_type(args.get("job_type"))
-        except ValueError as exc:
-            detail.update({"error": "unsupported_job_type", "message": str(exc)})
-            return str(exc), detail
-        payload: dict[str, Any] = {"type": job_type, "conversation_id": conv.id}
-        # 飞书会话：结果 announce 回 originating chat
-        if conv.source == "feishu" and conv.external_chat_id:
-            payload["delivery"] = {
-                "channel": "feishu",
-                "chat_id": conv.external_chat_id,
-                "conversation_id": conv.id,
-            }
-        task = ScheduledTask(
-            id=f"assistant-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}-{new_id()[:6]}",
-            name=task_name,
-            cron_or_interval=cron,
-            next_run_at=initial_run_at(cron, utcnow()),
-            enabled=True,
-            owner_scope="assistant",
-            description=task_name,
-            payload_template=payload,
-        )
-        session.add(task)
-        session.commit()
-        session.refresh(task)
-        services._log(session, actor="assistant", action="schedule_task", summary=f"创建定时任务：{task_name}", conversation_id=conv.id, detail={"task_id": task.id, "cron": cron, "job_type": job_type})
-        detail.update({"task_id": task.id, "name": task.name, "cron": cron, "job_type": job_type, "delivery": payload.get("delivery")})
-        return f"已创建定时任务「{task_name}」（{cron}）。", detail
 
     if name == "crawl_hotspots":
         crawl = await _crawl(session, "")

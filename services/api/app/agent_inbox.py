@@ -404,7 +404,7 @@ def render_event(ev: AgentEvent) -> str:
 
     if ev.source == "timer":
         note = payload.get("note") or payload.get("name") or "定时唤醒"
-        return f"[定时] {str(note)[:60]}{ptr}"
+        return f"[定时] {str(note)[:2000]}{ptr}"
 
     if ev.source == "observe":
         note = payload.get("note") or payload.get("message") or "观察通知"

@@ -14,7 +14,7 @@ from .bindings import provider_binding
 
 IMMUTABLE_ARGUMENTS={'project_id','projectId','artifact_id','artifactId','agent_id','agentId','bot_id','botId',
     'routine_id','run_id','doc_id','path','name','expectedVersion','expected_hash','version_id','tasks','steps','members',
-    'proposal_id','skill_id','slash','bot_name','task_group_id','parent_run_id','op','key'}
+    'task_id','action','proposal_id','skill_id','slash','bot_name','task_group_id','parent_run_id','op','key'}
 
 
 def reject(code='confirmation_stale',status=409):

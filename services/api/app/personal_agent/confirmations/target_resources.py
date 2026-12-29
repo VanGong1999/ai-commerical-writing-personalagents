@@ -10,7 +10,13 @@ from .target_roles import role_target
 
 def resource_targets(session,conv,name,args,actor):
     result=[]
-    if name in {'schedule_task','follow_up'}:
+    if name == 'manage_schedule':
+        from ..timers import matches_conversation
+        task = session.get(m.ScheduledTask, args['task_id'], populate_existing=True)
+        if not task or not matches_conversation(task, conv):
+            stale()
+        result.append(['timer', task.model_dump()])
+    if name in {'schedule_task','follow_up','manage_schedule'}:
         result.append(['scheduled_delivery',conv.source,conv.external_chat_id if conv.source=='feishu' else None])
     if name=='create_project':
         from ..projects import creation_target

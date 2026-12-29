@@ -5,7 +5,7 @@ from . import delegation
 from . import discovery
 from . import proposals
 from . import memory
-from . import workspace
+from . import workspace, timers
 from . import lifecycle
 from . import async_tasks
 
@@ -36,7 +36,9 @@ TOOL_HANDLERS = {
     'navigate': workspace.execute,
     'plan': workspace.execute,
     'read': workspace.execute,
-    'schedule_task': workspace.execute,
+    'schedule_task': timers.execute,
+    'list_schedules': timers.execute,
+    'manage_schedule': timers.execute,
     'search_knowledge': workspace.execute,
     'write': workspace.execute,
     'agent_inspect': lifecycle.execute,
@@ -44,7 +46,7 @@ TOOL_HANDLERS = {
     'agent_ps': lifecycle.execute,
     'agent_resume': lifecycle.execute,
     'agent_status': lifecycle.execute,
-    'follow_up': lifecycle.execute,
+    'follow_up': timers.execute,
     'steer_agent': lifecycle.execute,
     'stop_agent': lifecycle.execute,
     'cancel_async_task': async_tasks.execute,

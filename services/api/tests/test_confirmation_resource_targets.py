@@ -228,3 +228,15 @@ def test_actor_instruction_policy_change_invalidates_old_card(resources):
     card=pending(resources,'skill_update',{'skill_id':rows['skill'].id,'steps_md':'待批准步骤'})
     bot.never_do=['不再修改执行技能'];session.add(bot);session.commit()
     with pytest.raises(HTTPException):verify_confirmation(session,conv,card)
+
+
+def test_timer_control_card_cannot_change_after_scheduler_tick(resources):
+    session,conv,*_=resources
+    task=m.ScheduledTask(id='alarm',name='核对',owner_scope='assistant',enabled=True,
+        cron_or_interval='1h',payload_template={'conversation_id':conv.id,'type':'assistant.follow_up'})
+    session.add(task);session.commit()
+    card=pending(resources,'manage_schedule',{'task_id':task.id,'action':'pause'})
+    task.last_run_at=m.utcnow()
+    session.commit()
+    with pytest.raises(HTTPException) as error:verify_confirmation(session,conv,card)
+    assert error.value.status_code==409
