@@ -224,3 +224,25 @@ test("persistent heartbeat outage aborts in-flight work only after the last rene
     await keeper.stop();
   }
 });
+
+test("a stalled acquire or pause release frees the worker without replaying either mutation", async t => {
+  const {api} = await import("../src/apiClient.js");
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, "timeout", ms => timeout(Math.min(ms, 20)));
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (url, {signal}) => {
+    requests.push(new URL(url).pathname);
+    return new Promise((resolve, reject) => {
+      const fallback = setTimeout(() => resolve(Response.json({ok:true, leaseVersion:5})), 200);
+      signal?.addEventListener("abort", () => {
+        clearTimeout(fallback);
+        reject(signal.reason);
+      });
+    });
+  });
+  const result = await acquireRunLease(api, "r", "owner");
+  assert.deepEqual(result, {ok:false, reason:"lease_unavailable"});
+  await assert.rejects(api.releaseLease("r", {owner:"owner",leaseVersion:5,state:"paused"}),
+    error => error.code === "mutation_result_unknown" && error.cause?.name === "TimeoutError");
+  assert.deepEqual(requests, ["/api/v1/tasks/runs/r/lease", "/api/v1/tasks/runs/r/release"]);
+});

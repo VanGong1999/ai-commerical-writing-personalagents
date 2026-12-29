@@ -204,6 +204,10 @@ function kbPageQuery(opts={}) {
  return params;
 }
 
+// Acquire runs before heartbeat supervision and release runs after it stops.
+// Neither request may hold a worker slot indefinitely on a stalled socket.
+const LEASE_TRANSITION_TIMEOUT_MS = 30_000;
+
 export const api = {
   getAcceptanceEnvironment:()=>req("/acceptance/environment",{retryAttempts:1}),
   getRevalidationAdmission:(run,job)=>req(`/runs/${encodeURIComponent(run)}/revalidation-admission?${new URLSearchParams({job_id:job})}`,{retryAttempts:1}),
@@ -514,11 +518,13 @@ export const api = {
     }),
   // —— Agent Instance 租约（控制平面）——
   acquireLease: (runId, body) =>
-    req(`/tasks/runs/${runId}/lease`, { method: "POST", body: JSON.stringify(body) }),
+    req(`/tasks/runs/${runId}/lease`, { method: "POST", body: JSON.stringify(body),
+      signal: AbortSignal.timeout(LEASE_TRANSITION_TIMEOUT_MS) }),
   heartbeatRun: (runId, body, signal) =>
     req(`/tasks/runs/${runId}/heartbeat`, { method: "PATCH", signal, body: JSON.stringify(body) }),
   releaseLease: (runId, body) =>
-    req(`/tasks/runs/${runId}/release`, { method: "POST", body: JSON.stringify(body) }),
+    req(`/tasks/runs/${runId}/release`, { method: "POST", body: JSON.stringify(body),
+      signal: AbortSignal.timeout(LEASE_TRANSITION_TIMEOUT_MS) }),
   patchRunStatus: (runId, body) =>
     req(`/runs/${runId}/status`, {
       method: "PATCH",
