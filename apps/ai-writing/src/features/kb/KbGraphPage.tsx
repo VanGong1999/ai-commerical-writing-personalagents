@@ -24,9 +24,10 @@ function nodeColor(n: Node): string {
 export function KbGraphPage() {
   const { id } = useParams({ from: "/kb/graph/$id" });
   const nav = useNavigate();
-  const { data: graph } = useQuery({
+  const { data: graph, isPending, error, refetch } = useQuery({
     queryKey: ["kb-graph", id],
     queryFn: () => api.getGraph(id),
+    retry: false,
   });
   const [hidden, setHidden] = useState<Record<string, boolean>>({});
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -109,6 +110,16 @@ export function KbGraphPage() {
           </Button>
         }
       />
+      {isPending && <p role="status">正在读取图谱…</p>}
+      {error && (
+        <div role="alert">
+          {error.message.includes("graph not found")
+            ? "这份文档还没有图谱，请返回文档完成分析。"
+            : "图谱读取失败，请检查文档是否可用。"}
+          <Button size="sm" variant="ghost" onClick={() => void refetch()}>重新加载</Button>
+        </div>
+      )}
+      {graph && !nodes.length && <p role="status">图谱中尚无节点。</p>}
       <div className="row" style={{ flexWrap: "wrap", gap: 6, marginBottom: 10 }}>
         {types.map((t) => {
           const meta = NODE_TYPE_META[t] ?? NODE_TYPE_META.other;

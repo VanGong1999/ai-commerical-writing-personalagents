@@ -1,10 +1,10 @@
 import type { Artifact, ProjectFormat } from "@xiezuomanju/domain";
 import { Button, Panel, StreamPanel } from "@xiezuomanju/ui";
+import { ManuscriptStudio } from "./deliverables/manuscript";
 import type { DeliverableId } from "./deliverables";
 import {
   CharacterBiblePanel,
   deliverableCompletion,
-  ManuscriptStudio,
   OutlineDualView,
   PackagePanel,
   QcGatePanel,
