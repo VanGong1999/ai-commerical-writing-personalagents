@@ -562,3 +562,32 @@ async def test_fix3_raw_approval_keeps_acceptance_target(database, monkeypatch, 
         assert receipt.payload["approval_conversation_id"] == cid
         assert receipt.payload["approval_message_id"] == aid
         assert receipt.payload["approval_target_status"] == ("bound" if aid else "no_pending_confirmation")
+
+
+@pytest.mark.parametrize("text", ["请查看进度", "/followup 请继续核对"])
+def test_feishu_admission_rolls_back_claim_and_routing_together(database, monkeypatch, text):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "feishu"))
+    import handler
+    monkeypatch.setattr(handler, "engine", database)
+    monkeypatch.setattr(handler.get_settings(), "feishu_allowed_open_ids", "ou")
+    monkeypatch.setattr(handler, "get_delivery", lambda: SimpleNamespace(text=lambda *args: None))
+    eid = handler._persist_ingress(dict(kind="message", chat_id="oc_crash", open_id="ou", text=text), "om_crash", 0)
+    submit = inbox.submit_event
+
+    def crash_after_submit(*args, **kwargs):
+        submit(*args, **kwargs)
+        raise RuntimeError("interrupt after admission")
+
+    monkeypatch.setattr(inbox, "submit_event", crash_after_submit)
+    with pytest.raises(RuntimeError, match="interrupt after admission"):
+        asyncio.run(handler._route_ingress(eid))
+    with Session(database) as s:
+        assert s.get(AgentEvent, eid).status == "ingress_ready"
+        assert not s.exec(select(AgentEvent).where(AgentEvent.source == "feishu")).first()
+    monkeypatch.setattr(inbox, "submit_event", submit)
+    for _ in range(2):
+        asyncio.run(handler._route_ingress(eid))
+    with Session(database) as s:
+        assert s.get(AgentEvent, eid).status == "done"
+        admitted = s.exec(select(AgentEvent).where(AgentEvent.source == "feishu")).one()
+        assert admitted.dedupe_key == "om_crash" and admitted.reply_delivery["chat"] == "oc_crash"

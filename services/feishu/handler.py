@@ -119,7 +119,55 @@ def _busy_toast(exhausted=False):
     return {"toast": {"type": "info", "content": message}}
 
 
+async def _admit_text(event_id, decision):
+    """An SDK message and its durable destination commit or roll back together.
+
+    Only database routing runs here. Never hold the writer across inference,
+    an approval, or a transport call. Inner helpers can flush via session.commit
+    without committing the outer transaction.
+    """
+    notices = []
+    with engine.begin() as connection, Session(bind=connection, join_transaction_mode="rollback_only") as session:
+        claimed = session.execute(update(AgentEvent).where(
+            AgentEvent.id == event_id, AgentEvent.source == "feishu_ingress", _ingress_due()
+        ).values(status="done", claimed_at=utcnow(), processed_at=utcnow())).rowcount
+        if not claimed:
+            return
+        row = session.get(AgentEvent, event_id)
+        item = row.payload
+        chat = item.get("chat_id")
+        sender = item.get("open_id")
+        if not chat or not _allowed_sender(sender):
+            return
+        conv = find_or_create_conversation(session, open_id=sender, chat_id=chat,
+                                           chat_type=item.get("chat_type") or "p2p")
+        key = row.dedupe_key or row.id
+        if decision.action == "candidate":
+            from app.agent_inbox import submit_event
+            submit_event(session, conversation_id=conv.id, source="feishu_candidate", dedupe_key=key,
+                         payload={"message": decision.text, "chat_id": chat, "project_id": conv.project_id})
+        else:
+            followup = decision.action == "control"
+            await _run_chat(session, conv, chat, decision.command_arg if followup else decision.text,
+                            dedupe_key=key, target_bot_id=None if followup else decision.target_bot_id,
+                            mention_bot_ids=[] if followup else decision.mention_bot_ids, notices=notices)
+            if followup and not notices:
+                notices.append("已加入 followup 队列。")
+    for notice in notices:
+        get_delivery().text(chat, notice)
+
+
 async def _dispatch_ingress(event_id, *, decision=None):
+    with Session(engine) as session:
+        original = session.get(AgentEvent, event_id)
+        route = False
+        if original and original.source == "feishu_ingress" and original.payload.get("kind") == "message":
+            decision = decision or _message_decision(original.payload)
+            route = (not _is_approval(original.payload, decision)
+                     and (decision.action in {"process", "candidate"} or
+                          (decision.command == "followup" and decision.command_arg)))
+    if route:
+        return await _admit_text(event_id, decision)
     with Session(engine) as session:
         claimed = session.execute(update(AgentEvent).where(
             AgentEvent.id == event_id, _ingress_due()
@@ -404,7 +452,8 @@ async def handle_message_async(item: dict[str, Any]) -> dict[str, Any] | None:
             conv,
             chat_id,
             cleaned,
-            dedupe_key=item.get("ingress_id"),            target_bot_id=getattr(decision, "target_bot_id", None),
+            dedupe_key=item.get("ingress_id"),
+            target_bot_id=getattr(decision, "target_bot_id", None),
             mention_bot_ids=list(getattr(decision, "mention_bot_ids", None) or []),
         )
 
@@ -418,6 +467,7 @@ async def _run_chat(
     dedupe_key: str | None = None,
     target_bot_id: str | None = None,
     mention_bot_ids: list[str] | None = None,
+    notices: list[str] | None = None,
 ) -> None:
     """写入收件箱 → chief_runner 全双工 drain。"""
     from app.agent_inbox import submit_event
@@ -450,10 +500,11 @@ async def _run_chat(
         project_id=conv.project_id,
     )
     if route.get("action") == "steer":
-        delivery.text(
-            chat_id,
-            f"已直通运行中的「{route.get('agent_id') or 'Worker'}」，指令已追加。",
-        )
+        note = f"已直通运行中的「{route.get('agent_id') or 'Worker'}」，指令已追加。"
+        if notices is not None:
+            notices.append(note)
+        else:
+            delivery.text(chat_id, note)
         return
 
     submit_event(

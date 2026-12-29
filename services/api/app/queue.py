@@ -17,31 +17,44 @@ _memory_cancel: set[str] = set()
 _lock = threading.Lock()
 _redis = None
 _redis_failed = False
+_redis_retry_at = 0.0
+_redis_connect_lock = threading.Lock()
 
 
 def _get_redis():
-    global _redis, _redis_failed
-    if _redis_failed:
+    if _redis is not None:
+        return _redis
+    with _redis_connect_lock:
+        return _connect_redis()
+
+
+def _connect_redis():
+    global _redis, _redis_failed, _redis_retry_at
+    if _redis_failed and time.monotonic() < _redis_retry_at:
         return None
     if _redis is not None:
         return _redis
     try:
         import redis
 
-        client = redis.Redis.from_url(get_settings().redis_url, decode_responses=True)
+        client = redis.Redis.from_url(get_settings().redis_url, decode_responses=True, socket_connect_timeout=2)
         client.ping()
+        _redis_failed = False
         _redis = client
         return _redis
     except Exception as exc:  # noqa: BLE001
         logger.warning("Redis unavailable, falling back to in-memory queue: %s", exc)
         _redis_failed = True
+        _redis_retry_at = time.monotonic() + 5
         return None
 
 
 def reset_queue_clients() -> None:
-    global _redis, _redis_failed
-    _redis = None
-    _redis_failed = False
+    global _redis, _redis_failed, _redis_retry_at
+    with _redis_connect_lock:
+        _redis = None
+        _redis_failed = False
+        _redis_retry_at = 0.0
     with _lock:
         _memory_events.clear()
         _memory_queue.clear()
