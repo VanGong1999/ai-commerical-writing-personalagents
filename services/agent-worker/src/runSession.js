@@ -1979,7 +1979,7 @@ async function executeAgentJob({ job, run, publish, signal, onProgress, checkInt
       input:job.payload?.input,knowledgeVersion:knowledge?.version,securityMode:harness.securityMode,
       allowlist, depth, nestedStrictAllowlist, pipelineStage:input.pipelineStageId, pipelineExecution:input.pipelineExecutionId,
       callable:[...policy.callable].sort()});
-    recoveryMarker(remoteSteps,workingContext.scope);
+    workingContext.marker = recoveryMarker(remoteSteps,workingContext.scope);
     if (agent.id === "qc.bible_guard" && !depth && checkAdmission && !input.__evalOverrides &&
         policy.callable.has("memory_write") && Number.isSafeInteger(job.leaseVersion) && job.leaseVersion > 0) {
       const writeScope = () => ({runId,jobId:job.id,projectId,input,scope:workingContext.scope,leaseVersion:job.leaseVersion,
@@ -2322,8 +2322,12 @@ async function executeAgentJob({ job, run, publish, signal, onProgress, checkInt
     sent:remoteSteps.some(s => s.id === "dispatch:" + admission.id && s.kind === "model_call")};
   let dispatchPrompt = job.payload?.input?.assistantPrompt;
   if (exactResume && !critic?.recovered) {
-    if (workingContext.scope && !exactResume.incompleteRound && !exactResume.requiresVerification) {
-      workingContext.restored = restoreWorkingContext(remoteSteps, sessionStore?.readAll({privateWorkingContext:true}) || [], workingContext.scope, input.assistantPrompt || "", input.steerRevision);
+    if (workingContext.marker && !exactResume.incompleteRound && !exactResume.requiresVerification) {
+      const snapshots = sessionStore?.readAll({
+        privateWorkingContext:true, workingContextRef:workingContext.marker.payload.workingContextRef,
+      }) || [];
+      workingContext.restored = restoreWorkingContext(remoteSteps, snapshots, workingContext.scope,
+        input.assistantPrompt || "", input.steerRevision);
     }
     const state = workingContext.restored?.state;
     if (dispatchPrompt === undefined && state) {

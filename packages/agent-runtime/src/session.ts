@@ -3,8 +3,9 @@
  * 「The log is the agent」——规范化事件日志，崩溃后可忠实恢复。
  */
 
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, openSync, closeSync, fstatSync, readSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 
 export type SessionEventType =
   | "run_start"
@@ -39,7 +40,7 @@ export type SessionEvent = {
 
 export type SessionStore = {
   append: (event: SessionEvent) => void;
-  readAll: (options?: {privateWorkingContext?: boolean}) => SessionEvent[];
+  readAll: (options?: {privateWorkingContext?: boolean; workingContextRef?: string}) => SessionEvent[];
   path: string;
 };
 
@@ -54,24 +55,68 @@ function safeParseLine(line: string): SessionEvent | null {
   }
 }
 
+// Keep a torn record for diagnosis, but never let it swallow the next event.
+// A complete JSON value that only lost its LF is still a valid receipt.
+function needsSeparator(path: string): boolean {
+  const fd = openSync(path, "r");
+  try {
+    const {size} = fstatSync(fd);
+    const last = Buffer.alloc(1);
+    return size > 0 && readSync(fd,last,0,1,size-1) === 1 && last[0] !== 10;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// A long run can accumulate many private snapshots. Decode one block at
+// a time and discard unselected events before reading the next block.
+function* sessionLines(path: string): Generator<string> {
+  const block = Buffer.allocUnsafe(64 * 1024);
+  const decoder = new StringDecoder("utf8");
+  const fd = openSync(path, "r");
+  try {
+    let remaining = fstatSync(fd).size;
+    let partial = "";
+    while (remaining > 0) {
+      const count = readSync(fd,block,0,Math.min(block.length,remaining),null);
+      if (!count) break;
+      remaining -= count;
+      const lines = decoder.write(block.subarray(0,count)).split("\n");
+      lines[0] = partial + lines[0];
+      partial = lines.pop()!;
+      yield* lines;
+    }
+    yield partial + decoder.end();
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export function createJsonlSessionStore(filePath: string): SessionStore {
   const dir = dirname(filePath);
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
   if (!existsSync(filePath)) writeFileSync(filePath, "", {encoding:"utf8", mode:0o600, flag:"a"});
 
+  let firstAppend = true;
   return {
     path: filePath,
     append(event: SessionEvent) {
       // 写前落盘：Hermes 风格「API 调用前也记」由调用方保证时序
       if (event.type === "private_working_context") chmodSync(filePath, 0o600);
-      appendFileSync(filePath, `${JSON.stringify(event)}\n`, "utf8");
+      const prefix = firstAppend && needsSeparator(filePath) ? "\n" : "";
+      appendFileSync(filePath, `${prefix}${JSON.stringify(event)}\n`, {
+        encoding:"utf8", mode:0o600, flush:event.type === "private_working_context",
+      });
+      firstAppend = false;
     },
     readAll(options) {
-      const raw = readFileSync(filePath, "utf8");
       const out: SessionEvent[] = [];
-      for (const line of raw.split("\n")) {
+      for (const line of sessionLines(filePath)) {
         const ev = safeParseLine(line);
-        if (ev && (options?.privateWorkingContext || ev.type !== "private_working_context")) out.push(ev);
+        if (!ev || (!options?.privateWorkingContext && ev.type === "private_working_context")) continue;
+        if (options?.workingContextRef !== undefined &&
+            (ev.type !== "private_working_context" || ev.payload?.ref !== options.workingContextRef)) continue;
+        out.push(ev);
       }
       return out;
     },

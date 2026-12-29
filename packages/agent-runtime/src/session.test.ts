@@ -1,6 +1,10 @@
+import {appendFileSync, mkdtempSync, rmSync} from "node:fs";
+import {join} from "node:path";
+import {tmpdir} from "node:os";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  createJsonlSessionStore,
   inspectCrashBoundary,
   type SessionEvent,
   type SessionEventType,
@@ -41,5 +45,39 @@ describe("inspectCrashBoundary", () => {
   it("run_end/receipt 后不存疑", () => {
     assert.equal(inspectCrashBoundary([ev("run_end")]).inDoubt, false);
     assert.equal(inspectCrashBoundary([ev("receipt")]).inDoubt, false);
+  });
+});
+
+describe("JSONL restart", () => {
+  for (const partial of [true,false]) {
+    it(`keeps the first resumed tool event after a ${partial ? "torn" : "complete"} final line without LF`, t => {
+      const dir = mkdtempSync(join(tmpdir(),"session-restart-"));
+      t.after(()=>rmSync(dir,{recursive:true,force:true}));
+      const path = join(dir,"events.jsonl");
+      const initial = createJsonlSessionStore(path);
+      initial.append(ev("run_start"));
+      const reply = Buffer.from(JSON.stringify(ev("reply",{text:"最后一段🌧"})));
+      appendFileSync(path,partial ? reply.subarray(0,reply.indexOf("🌧")+2) : reply);
+      const reopened = createJsonlSessionStore(path);
+      reopened.append(ev("tool_call",{id:"actual",name:"artifact_update"}));
+      const events = reopened.readAll();
+      assert.deepEqual(events.map(e=>e.type),partial ? ["run_start","tool_call"] : ["run_start","reply","tool_call"]);
+      assert.equal(inspectCrashBoundary(events).inDoubt,true);
+    });
+  }
+
+  it("restores only the server-confirmed private snapshot even with a later orphan and multi-block Unicode", t=>{
+    const dir = mkdtempSync(join(tmpdir(),"session-private-"));
+    t.after(()=>rmSync(dir,{recursive:true,force:true}));
+    const store = createJsonlSessionStore(join(dir,"events.jsonl"));
+    const value = "线索🌧".repeat(23000);
+    store.append(ev("run_start"));
+    for (const ref of ["old","acknowledged","orphan"]) store.append(ev("private_working_context",{ref,value}));
+    store.append(ev("heartbeat"));
+    const restarted = createJsonlSessionStore(store.path);
+    assert.deepEqual(restarted.readAll().map(e=>e.type),["run_start","heartbeat"]);
+    const selected = restarted.readAll({privateWorkingContext:true, workingContextRef:"acknowledged"});
+    assert.deepEqual(selected,[ev("private_working_context",{ref:"acknowledged",value})]);
+    assert.deepEqual(restarted.readAll({privateWorkingContext:true, workingContextRef:"missing"}),[]);
   });
 });
