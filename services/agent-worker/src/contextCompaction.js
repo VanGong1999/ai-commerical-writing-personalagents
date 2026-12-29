@@ -105,7 +105,7 @@ export async function maybeCompact({
   const pack = buildHandoffPack(handoff);
   state.handoffs += 1;
   state.compactions = 0;
-  const memo = result.messages.find(m => m.role === "user" && m.content === result.summary);
+  const memo = result.messages.find(m => m.role === "user" && Array.isArray(m.compactionEvidence) && m.content === result.summary);
   const userContent = new Set(result.messages.filter(m => m.role === "user").map(m => m.content));
   const missing = goalParts.filter(part => !userContent.has(part));
   const providerPack = missing.length === goalParts.length ? pack

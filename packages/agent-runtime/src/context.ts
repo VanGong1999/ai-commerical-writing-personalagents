@@ -98,6 +98,13 @@ export function isCompactionSummary(text: string): boolean {
   return text.startsWith(COMPACTION_HEADER) || text.startsWith("## Handoff");
 }
 
+// A title in pasted text is never proof of a locally generated checkpoint.
+// Old unmarked transcripts stay intact as user text, never as verified receipts.
+function isInternalMemo(message: ChatMessage): boolean {
+  return message.role === "user" && Array.isArray(message.compactionEvidence)
+    && typeof message.compactionNotes === "string";
+}
+
 function withoutEvidenceSections(text: string): string {
   const lines: string[] = [];
   let evidenceSection = false;
@@ -117,7 +124,7 @@ export function deterministicSummary(messages: ChatMessage[]): string {
   const prior: string[] = [];
   for (const m of messages) {
     const text = typeof m.content === "string" ? m.content : "";
-    if (m.role === "user" && isCompactionSummary(text)) {
+    if (isInternalMemo(m)) {
       const memo = typeof m.compactionNotes === "string" ? m.compactionNotes : withoutEvidenceSections(text);
       prior.push(memo.length > 3000 ? memo.slice(0,1500)+"\n…（旧工作摘要节选；完整记录保留在运行账本）…\n"+memo.slice(-1500) : memo);
       continue;
@@ -548,7 +555,8 @@ function planCompaction(messages: ChatMessage[], cfg: CompactionConfig): Compact
   const estimatedBefore = estimateTokens(messages);
   // The worker sends the original transcript when compaction is skipped.
   if (estimatedBefore < trigger) return { skip: messages, estimatedBefore };
-  const boundary = cfg.preserveFrom ? messages.indexOf(cfg.preserveFrom) : -1;
+  const requested = cfg.preserveFrom ? messages.indexOf(cfg.preserveFrom) : -1;
+  const boundary = requested < 0 ? -1 : findSafeCutIndex(messages, messages.length - requested);
   const prefix = boundary < 0 ? messages : messages.slice(0, boundary);
   const suffix = boundary < 0 ? [] : messages.slice(boundary);
   const working = microCompactToolResults(prefix,1200,cfg.preserveToolResult);
@@ -565,7 +573,7 @@ function planCompaction(messages: ChatMessage[], cfg: CompactionConfig): Compact
   const rest: ChatMessage[] = [];
   const followUps = new Set<ChatMessage>();
   for (const m of compressible) {
-    const isSummary = m.role === "user" && typeof m.content === "string" && isCompactionSummary(m.content);
+    const isSummary = isInternalMemo(m);
     if (m.role === "user" && !isSummary) {
       if (head.length || rest.length) followUps.add(m);
       else head.push(m);
@@ -636,12 +644,6 @@ function finishCompaction(plan: CompactionPlan, summaryText: string): Compaction
   };
   for (const m of plan.middle) {
     if (Array.isArray(m.compactionEvidence)) m.compactionEvidence.forEach(remember);
-    else if (m.role === "user" && typeof m.content === "string" && isCompactionSummary(m.content)) {
-      // Migrate older persisted summaries without nesting their whole text.
-      for (const line of m.content.split("\n")) {
-        try { remember(JSON.parse(line)); } catch { /* ordinary prose */ }
-      }
-    }
   }
   for (const line of toolEvidence(plan.middle).split("\n")) {
     try { remember(JSON.parse(line)); } catch { /* no tool evidence */ }
