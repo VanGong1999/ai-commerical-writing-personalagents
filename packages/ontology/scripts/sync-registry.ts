@@ -30,17 +30,25 @@ const OBJECT_SCHEMA_EXPORTS = new Set(
 
 function scanSchemas(file: string): { name: string; kindHint: "enum" | "object" | "unknown" }[] {
   const text = readFileSync(join(domainSrc, file), "utf8");
-  const names = [...text.matchAll(SCHEMA_RE)].map((m) => m[1]);
-  return names.map((name) => {
-    const idx = text.indexOf(`export const ${name}`);
-    const slice = text.slice(idx, idx + 400);
-    const kindHint = slice.includes("z.enum(")
-      ? "enum"
-      : slice.includes("z.object(")
-        ? "object"
-        : "unknown";
-    return { name, kindHint };
+  const schemas = [...text.matchAll(SCHEMA_RE)].map(match => {
+    // Inspect this initializer only. A nested enum or the next export must not
+    // turn an object schema into an enum.
+    const init = text.slice(match.index! + match[0].length).trimStart();
+    const kindHint = /^z\s*\.\s*enum\s*\(/.test(init) ? "enum" as const
+      : /^z\s*\.\s*object\s*\(/.test(init) ? "object" as const : "unknown" as const;
+    return { name: match[1], kindHint };
   });
+  if (file === "nines-workflow.ts") {
+    for (const block of text.matchAll(/export\s*\{([^}]+)\}\s*from\s*["']\.\/(nines-workflow\/[\w-]+\.ts)["']/g)) {
+      const definitions = new Map(scanSchemas(block[2]).map(row => [row.name, row]));
+      for (const name of block[1].match(/\b\w+Schema\b/g) ?? []) {
+        const entry = definitions.get(name);
+        if (!entry) throw new Error(`Unresolved schema ${name} in ${block[2]}`);
+        schemas.push(entry);
+      }
+    }
+  }
+  return schemas;
 }
 
 function apiNameFromSchema(schema: string): string {
@@ -48,7 +56,7 @@ function apiNameFromSchema(schema: string): string {
 }
 
 function build() {
-  const files = ["nines-workflow.ts", "story-graph.ts", "entities.ts", "enums.ts", "gates.ts"];
+  const files = ["nines-workflow.ts", "story-graph.ts", "entities.ts", "enums.ts", "gates.ts", "duanju-charlie.ts"];
   const scanned: { name: string; kindHint: string; source: string }[] = [];
   for (const f of files) {
     for (const s of scanSchemas(f)) {

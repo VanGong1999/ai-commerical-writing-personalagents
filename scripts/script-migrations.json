@@ -1,4 +1,5 @@
 {
+  "scripts/generate-social-preview.py": "scripts/maintenance/generate-social-preview.py",
   "scripts/e2e-real-memory-pages.py": "scripts/acceptance/e2e-real-memory-pages.py",
   "scripts/real_acceptance_processes.py": "scripts/acceptance/real_acceptance_processes.py",
   "scripts/e2e-minimax-personal.mjs": "scripts/acceptance/e2e-minimax-personal.mjs",

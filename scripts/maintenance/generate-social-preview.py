@@ -8,7 +8,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 WIDTH, HEIGHT = 1280, 640
-OUT = Path(__file__).resolve().parents[1] / "docs-public" / "assets" / "social-preview.png"
+OUT = Path(__file__).resolve().parents[2] / "docs-public" / "assets" / "social-preview.png"
 
 TITLE = "AI Commercial Writing"
 TAGLINE = "Build your own team of always-on AI writing colleagues."

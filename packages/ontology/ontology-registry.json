@@ -1,6 +1,6 @@
 {
   "schemaVersion": "writing-ontology/1",
-  "generatedAt": "2026-12-04T13:26:37.533Z",
+  "generatedAt": "2026-12-29T08:46:28.961Z",
   "sharedProperties": [
     {
       "apiName": "projectId",
@@ -755,13 +755,6 @@
       "description": "from nines-workflow.ts"
     },
     {
-      "apiName": "EmotionChainNode",
-      "displayName": "EmotionChainNode",
-      "kind": "value_type",
-      "schemaExport": "EmotionChainNodeSchema",
-      "description": "from nines-workflow.ts"
-    },
-    {
       "apiName": "ChaseWifePhase",
       "displayName": "ChaseWifePhase",
       "kind": "value_type",
@@ -773,20 +766,6 @@
       "displayName": "DissectPurpose",
       "kind": "value_type",
       "schemaExport": "DissectPurposeSchema",
-      "description": "from nines-workflow.ts"
-    },
-    {
-      "apiName": "TextEncodingCheck",
-      "displayName": "TextEncodingCheck",
-      "kind": "value_type",
-      "schemaExport": "TextEncodingCheckSchema",
-      "description": "from nines-workflow.ts"
-    },
-    {
-      "apiName": "EmotionCurvePoint",
-      "displayName": "EmotionCurvePoint",
-      "kind": "value_type",
-      "schemaExport": "EmotionCurvePointSchema",
       "description": "from nines-workflow.ts"
     },
     {
@@ -888,13 +867,6 @@
       "description": "from nines-workflow.ts"
     },
     {
-      "apiName": "MethodSpectrumState",
-      "displayName": "MethodSpectrumState",
-      "kind": "value_type",
-      "schemaExport": "MethodSpectrumStateSchema",
-      "description": "from nines-workflow.ts"
-    },
-    {
       "apiName": "SixElementKey",
       "displayName": "SixElementKey",
       "kind": "value_type",
@@ -902,38 +874,10 @@
       "description": "from nines-workflow.ts"
     },
     {
-      "apiName": "SixElementRow",
-      "displayName": "SixElementRow",
-      "kind": "value_type",
-      "schemaExport": "SixElementRowSchema",
-      "description": "from nines-workflow.ts"
-    },
-    {
-      "apiName": "SixElementsMapping",
-      "displayName": "SixElementsMapping",
-      "kind": "value_type",
-      "schemaExport": "SixElementsMappingSchema",
-      "description": "from nines-workflow.ts"
-    },
-    {
       "apiName": "EmotionSlope",
       "displayName": "EmotionSlope",
       "kind": "value_type",
       "schemaExport": "EmotionSlopeSchema",
-      "description": "from nines-workflow.ts"
-    },
-    {
-      "apiName": "CharacterTrinity",
-      "displayName": "CharacterTrinity",
-      "kind": "value_type",
-      "schemaExport": "CharacterTrinitySchema",
-      "description": "from nines-workflow.ts"
-    },
-    {
-      "apiName": "SwapCandidate",
-      "displayName": "SwapCandidate",
-      "kind": "value_type",
-      "schemaExport": "SwapCandidateSchema",
       "description": "from nines-workflow.ts"
     },
     {
@@ -983,13 +927,6 @@
       "displayName": "WorkGenreLabel",
       "kind": "value_type",
       "schemaExport": "WorkGenreLabelSchema",
-      "description": "from nines-workflow.ts"
-    },
-    {
-      "apiName": "ShowDontTellScan",
-      "displayName": "ShowDontTellScan",
-      "kind": "value_type",
-      "schemaExport": "ShowDontTellScanSchema",
       "description": "from nines-workflow.ts"
     },
     {
@@ -1126,24 +1063,10 @@
       "description": "from nines-workflow.ts"
     },
     {
-      "apiName": "ImmersionVillainCard",
-      "displayName": "ImmersionVillainCard",
-      "kind": "value_type",
-      "schemaExport": "ImmersionVillainCardSchema",
-      "description": "from nines-workflow.ts"
-    },
-    {
       "apiName": "ImmersionDiagLevel",
       "displayName": "ImmersionDiagLevel",
       "kind": "value_type",
       "schemaExport": "ImmersionDiagLevelSchema",
-      "description": "from nines-workflow.ts"
-    },
-    {
-      "apiName": "ProseForceChecklist",
-      "displayName": "ProseForceChecklist",
-      "kind": "value_type",
-      "schemaExport": "ProseForceChecklistSchema",
       "description": "from nines-workflow.ts"
     },
     {
@@ -1182,20 +1105,6 @@
       "description": "from nines-workflow.ts"
     },
     {
-      "apiName": "AiReviseDraft",
-      "displayName": "AiReviseDraft",
-      "kind": "value_type",
-      "schemaExport": "AiReviseDraftSchema",
-      "description": "from nines-workflow.ts"
-    },
-    {
-      "apiName": "LengthPacePolicy",
-      "displayName": "LengthPacePolicy",
-      "kind": "value_type",
-      "schemaExport": "LengthPacePolicySchema",
-      "description": "from nines-workflow.ts"
-    },
-    {
       "apiName": "AudienceBucket",
       "displayName": "AudienceBucket",
       "kind": "value_type",
@@ -1210,24 +1119,10 @@
       "description": "from nines-workflow.ts"
     },
     {
-      "apiName": "DesireFearSecret",
-      "displayName": "DesireFearSecret",
-      "kind": "value_type",
-      "schemaExport": "DesireFearSecretSchema",
-      "description": "from nines-workflow.ts"
-    },
-    {
       "apiName": "DiffCpPreset",
       "displayName": "DiffCpPreset",
       "kind": "value_type",
       "schemaExport": "DiffCpPresetSchema",
-      "description": "from nines-workflow.ts"
-    },
-    {
-      "apiName": "CoolAbuseEvent",
-      "displayName": "CoolAbuseEvent",
-      "kind": "value_type",
-      "schemaExport": "CoolAbuseEventSchema",
       "description": "from nines-workflow.ts"
     },
     {
@@ -1238,31 +1133,10 @@
       "description": "from nines-workflow.ts"
     },
     {
-      "apiName": "PitchEthicsGate",
-      "displayName": "PitchEthicsGate",
-      "kind": "value_type",
-      "schemaExport": "PitchEthicsGateSchema",
-      "description": "from nines-workflow.ts"
-    },
-    {
-      "apiName": "OutlinePerEpReview",
-      "displayName": "OutlinePerEpReview",
-      "kind": "value_type",
-      "schemaExport": "OutlinePerEpReviewSchema",
-      "description": "from nines-workflow.ts"
-    },
-    {
       "apiName": "RollingMilestone",
       "displayName": "RollingMilestone",
       "kind": "value_type",
       "schemaExport": "RollingMilestoneSchema",
-      "description": "from nines-workflow.ts"
-    },
-    {
-      "apiName": "ExtendForm",
-      "displayName": "ExtendForm",
-      "kind": "value_type",
-      "schemaExport": "ExtendFormSchema",
       "description": "from nines-workflow.ts"
     },
     {
@@ -1280,48 +1154,6 @@
       "description": "from nines-workflow.ts"
     },
     {
-      "apiName": "FemaleCharCard",
-      "displayName": "FemaleCharCard",
-      "kind": "value_type",
-      "schemaExport": "FemaleCharCardSchema",
-      "description": "from nines-workflow.ts"
-    },
-    {
-      "apiName": "FemalePaceNode",
-      "displayName": "FemalePaceNode",
-      "kind": "value_type",
-      "schemaExport": "FemalePaceNodeSchema",
-      "description": "from nines-workflow.ts"
-    },
-    {
-      "apiName": "FemalePacePhase",
-      "displayName": "FemalePacePhase",
-      "kind": "value_type",
-      "schemaExport": "FemalePacePhaseSchema",
-      "description": "from nines-workflow.ts"
-    },
-    {
-      "apiName": "FemaleEmotionSample",
-      "displayName": "FemaleEmotionSample",
-      "kind": "value_type",
-      "schemaExport": "FemaleEmotionSampleSchema",
-      "description": "from nines-workflow.ts"
-    },
-    {
-      "apiName": "FemaleMonetizePlan",
-      "displayName": "FemaleMonetizePlan",
-      "kind": "value_type",
-      "schemaExport": "FemaleMonetizePlanSchema",
-      "description": "from nines-workflow.ts"
-    },
-    {
-      "apiName": "ElementComboBoard",
-      "displayName": "ElementComboBoard",
-      "kind": "value_type",
-      "schemaExport": "ElementComboBoardSchema",
-      "description": "from nines-workflow.ts"
-    },
-    {
       "apiName": "StoryNodeKind",
       "displayName": "StoryNodeKind",
       "kind": "value_type",
@@ -1334,34 +1166,6 @@
       "kind": "value_type",
       "schemaExport": "StoryEdgeKindSchema",
       "description": "from story-graph.ts"
-    },
-    {
-      "apiName": "CriticReview",
-      "displayName": "CriticReview",
-      "kind": "value_type",
-      "schemaExport": "CriticReviewSchema",
-      "description": "from entities.ts"
-    },
-    {
-      "apiName": "TaskProposal",
-      "displayName": "TaskProposal",
-      "kind": "value_type",
-      "schemaExport": "TaskProposalSchema",
-      "description": "from entities.ts"
-    },
-    {
-      "apiName": "Hotspot",
-      "displayName": "Hotspot",
-      "kind": "value_type",
-      "schemaExport": "HotspotSchema",
-      "description": "from entities.ts"
-    },
-    {
-      "apiName": "ScheduledTask",
-      "displayName": "ScheduledTask",
-      "kind": "value_type",
-      "schemaExport": "ScheduledTaskSchema",
-      "description": "from entities.ts"
     },
     {
       "apiName": "ProjectFormat",
@@ -1513,6 +1317,13 @@
       "description": "from nines-workflow.ts"
     },
     {
+      "apiName": "EmotionChainNode",
+      "displayName": "EmotionChainNode",
+      "kind": "struct",
+      "schemaExport": "EmotionChainNodeSchema",
+      "description": "from nines-workflow.ts"
+    },
+    {
       "apiName": "ChaseWifeRound",
       "displayName": "ChaseWifeRound",
       "kind": "struct",
@@ -1524,6 +1335,20 @@
       "displayName": "ChaseWifeTemplate",
       "kind": "struct",
       "schemaExport": "ChaseWifeTemplateSchema",
+      "description": "from nines-workflow.ts"
+    },
+    {
+      "apiName": "TextEncodingCheck",
+      "displayName": "TextEncodingCheck",
+      "kind": "struct",
+      "schemaExport": "TextEncodingCheckSchema",
+      "description": "from nines-workflow.ts"
+    },
+    {
+      "apiName": "EmotionCurvePoint",
+      "displayName": "EmotionCurvePoint",
+      "kind": "struct",
+      "schemaExport": "EmotionCurvePointSchema",
       "description": "from nines-workflow.ts"
     },
     {
@@ -1604,6 +1429,27 @@
       "description": "from nines-workflow.ts"
     },
     {
+      "apiName": "MethodSpectrumState",
+      "displayName": "MethodSpectrumState",
+      "kind": "struct",
+      "schemaExport": "MethodSpectrumStateSchema",
+      "description": "from nines-workflow.ts"
+    },
+    {
+      "apiName": "SixElementRow",
+      "displayName": "SixElementRow",
+      "kind": "struct",
+      "schemaExport": "SixElementRowSchema",
+      "description": "from nines-workflow.ts"
+    },
+    {
+      "apiName": "SixElementsMapping",
+      "displayName": "SixElementsMapping",
+      "kind": "struct",
+      "schemaExport": "SixElementsMappingSchema",
+      "description": "from nines-workflow.ts"
+    },
+    {
       "apiName": "WashSegment",
       "displayName": "WashSegment",
       "kind": "struct",
@@ -1646,6 +1492,13 @@
       "description": "from nines-workflow.ts"
     },
     {
+      "apiName": "CharacterTrinity",
+      "displayName": "CharacterTrinity",
+      "kind": "struct",
+      "schemaExport": "CharacterTrinitySchema",
+      "description": "from nines-workflow.ts"
+    },
+    {
       "apiName": "CharacterSanzijing",
       "displayName": "CharacterSanzijing",
       "kind": "struct",
@@ -1664,6 +1517,13 @@
       "displayName": "QcPriorityChecklist",
       "kind": "struct",
       "schemaExport": "QcPriorityChecklistSchema",
+      "description": "from nines-workflow.ts"
+    },
+    {
+      "apiName": "SwapCandidate",
+      "displayName": "SwapCandidate",
+      "kind": "struct",
+      "schemaExport": "SwapCandidateSchema",
       "description": "from nines-workflow.ts"
     },
     {
@@ -1692,6 +1552,13 @@
       "displayName": "ShowDontTellHit",
       "kind": "struct",
       "schemaExport": "ShowDontTellHitSchema",
+      "description": "from nines-workflow.ts"
+    },
+    {
+      "apiName": "ShowDontTellScan",
+      "displayName": "ShowDontTellScan",
+      "kind": "struct",
+      "schemaExport": "ShowDontTellScanSchema",
       "description": "from nines-workflow.ts"
     },
     {
@@ -1863,6 +1730,13 @@
       "description": "from nines-workflow.ts"
     },
     {
+      "apiName": "ImmersionVillainCard",
+      "displayName": "ImmersionVillainCard",
+      "kind": "struct",
+      "schemaExport": "ImmersionVillainCardSchema",
+      "description": "from nines-workflow.ts"
+    },
+    {
       "apiName": "EditorialAsk",
       "displayName": "EditorialAsk",
       "kind": "struct",
@@ -1874,6 +1748,13 @@
       "displayName": "ImmersionFiveAudit",
       "kind": "struct",
       "schemaExport": "ImmersionFiveAuditSchema",
+      "description": "from nines-workflow.ts"
+    },
+    {
+      "apiName": "ProseForceChecklist",
+      "displayName": "ProseForceChecklist",
+      "kind": "struct",
+      "schemaExport": "ProseForceChecklistSchema",
       "description": "from nines-workflow.ts"
     },
     {
@@ -1947,10 +1828,24 @@
       "description": "from nines-workflow.ts"
     },
     {
+      "apiName": "AiReviseDraft",
+      "displayName": "AiReviseDraft",
+      "kind": "struct",
+      "schemaExport": "AiReviseDraftSchema",
+      "description": "from nines-workflow.ts"
+    },
+    {
       "apiName": "AiReviseFlow",
       "displayName": "AiReviseFlow",
       "kind": "struct",
       "schemaExport": "AiReviseFlowSchema",
+      "description": "from nines-workflow.ts"
+    },
+    {
+      "apiName": "LengthPacePolicy",
+      "displayName": "LengthPacePolicy",
+      "kind": "struct",
+      "schemaExport": "LengthPacePolicySchema",
       "description": "from nines-workflow.ts"
     },
     {
@@ -2059,6 +1954,13 @@
       "description": "from nines-workflow.ts"
     },
     {
+      "apiName": "DesireFearSecret",
+      "displayName": "DesireFearSecret",
+      "kind": "struct",
+      "schemaExport": "DesireFearSecretSchema",
+      "description": "from nines-workflow.ts"
+    },
+    {
       "apiName": "DiffCpCombo",
       "displayName": "DiffCpCombo",
       "kind": "struct",
@@ -2108,6 +2010,13 @@
       "description": "from nines-workflow.ts"
     },
     {
+      "apiName": "CoolAbuseEvent",
+      "displayName": "CoolAbuseEvent",
+      "kind": "struct",
+      "schemaExport": "CoolAbuseEventSchema",
+      "description": "from nines-workflow.ts"
+    },
+    {
       "apiName": "CoarseOutline",
       "displayName": "CoarseOutline",
       "kind": "struct",
@@ -2143,6 +2052,13 @@
       "description": "from nines-workflow.ts"
     },
     {
+      "apiName": "PitchEthicsGate",
+      "displayName": "PitchEthicsGate",
+      "kind": "struct",
+      "schemaExport": "PitchEthicsGateSchema",
+      "description": "from nines-workflow.ts"
+    },
+    {
       "apiName": "LoglineSocialConfirm",
       "displayName": "LoglineSocialConfirm",
       "kind": "struct",
@@ -2154,6 +2070,13 @@
       "displayName": "PromptTrimAck",
       "kind": "struct",
       "schemaExport": "PromptTrimAckSchema",
+      "description": "from nines-workflow.ts"
+    },
+    {
+      "apiName": "OutlinePerEpReview",
+      "displayName": "OutlinePerEpReview",
+      "kind": "struct",
+      "schemaExport": "OutlinePerEpReviewSchema",
       "description": "from nines-workflow.ts"
     },
     {
@@ -2196,6 +2119,13 @@
       "displayName": "DialogueHarshChecklist",
       "kind": "struct",
       "schemaExport": "DialogueHarshChecklistSchema",
+      "description": "from nines-workflow.ts"
+    },
+    {
+      "apiName": "ExtendForm",
+      "displayName": "ExtendForm",
+      "kind": "struct",
+      "schemaExport": "ExtendFormSchema",
       "description": "from nines-workflow.ts"
     },
     {
@@ -2346,6 +2276,13 @@
       "description": "from nines-workflow.ts"
     },
     {
+      "apiName": "FemaleCharCard",
+      "displayName": "FemaleCharCard",
+      "kind": "struct",
+      "schemaExport": "FemaleCharCardSchema",
+      "description": "from nines-workflow.ts"
+    },
+    {
       "apiName": "FemaleCharCraft",
       "displayName": "FemaleCharCraft",
       "kind": "struct",
@@ -2402,6 +2339,20 @@
       "description": "from nines-workflow.ts"
     },
     {
+      "apiName": "FemalePaceNode",
+      "displayName": "FemalePaceNode",
+      "kind": "struct",
+      "schemaExport": "FemalePaceNodeSchema",
+      "description": "from nines-workflow.ts"
+    },
+    {
+      "apiName": "FemalePacePhase",
+      "displayName": "FemalePacePhase",
+      "kind": "struct",
+      "schemaExport": "FemalePacePhaseSchema",
+      "description": "from nines-workflow.ts"
+    },
+    {
       "apiName": "FemalePaceSixHazards",
       "displayName": "FemalePaceSixHazards",
       "kind": "struct",
@@ -2413,6 +2364,13 @@
       "displayName": "FemalePaceCurveReport",
       "kind": "struct",
       "schemaExport": "FemalePaceCurveReportSchema",
+      "description": "from nines-workflow.ts"
+    },
+    {
+      "apiName": "FemaleEmotionSample",
+      "displayName": "FemaleEmotionSample",
+      "kind": "struct",
+      "schemaExport": "FemaleEmotionSampleSchema",
       "description": "from nines-workflow.ts"
     },
     {
@@ -2437,6 +2395,13 @@
       "description": "from nines-workflow.ts"
     },
     {
+      "apiName": "FemaleMonetizePlan",
+      "displayName": "FemaleMonetizePlan",
+      "kind": "struct",
+      "schemaExport": "FemaleMonetizePlanSchema",
+      "description": "from nines-workflow.ts"
+    },
+    {
       "apiName": "FemaleSerialMonitor",
       "displayName": "FemaleSerialMonitor",
       "kind": "struct",
@@ -2455,6 +2420,13 @@
       "displayName": "FemaleFourSwapThree",
       "kind": "struct",
       "schemaExport": "FemaleFourSwapThreeSchema",
+      "description": "from nines-workflow.ts"
+    },
+    {
+      "apiName": "ElementComboBoard",
+      "displayName": "ElementComboBoard",
+      "kind": "struct",
+      "schemaExport": "ElementComboBoardSchema",
       "description": "from nines-workflow.ts"
     },
     {
@@ -2581,6 +2553,13 @@
       "displayName": "CoreHookMotiveLines",
       "kind": "struct",
       "schemaExport": "CoreHookMotiveLinesSchema",
+      "description": "from entities.ts"
+    },
+    {
+      "apiName": "CriticReview",
+      "displayName": "CriticReview",
+      "kind": "struct",
+      "schemaExport": "CriticReviewSchema",
       "description": "from entities.ts"
     },
     {
@@ -2759,10 +2738,31 @@
       "description": "from entities.ts"
     },
     {
+      "apiName": "TaskProposal",
+      "displayName": "TaskProposal",
+      "kind": "struct",
+      "schemaExport": "TaskProposalSchema",
+      "description": "from entities.ts"
+    },
+    {
       "apiName": "ProviderConfig",
       "displayName": "ProviderConfig",
       "kind": "struct",
       "schemaExport": "ProviderConfigSchema",
+      "description": "from entities.ts"
+    },
+    {
+      "apiName": "Hotspot",
+      "displayName": "Hotspot",
+      "kind": "struct",
+      "schemaExport": "HotspotSchema",
+      "description": "from entities.ts"
+    },
+    {
+      "apiName": "ScheduledTask",
+      "displayName": "ScheduledTask",
+      "kind": "struct",
+      "schemaExport": "ScheduledTaskSchema",
       "description": "from entities.ts"
     },
     {
@@ -2771,6 +2771,104 @@
       "kind": "struct",
       "schemaExport": "CreateProjectInputSchema",
       "description": "from entities.ts"
+    },
+    {
+      "apiName": "CharlieBeatRow",
+      "displayName": "CharlieBeatRow",
+      "kind": "struct",
+      "schemaExport": "CharlieBeatRowSchema",
+      "description": "from duanju-charlie.ts"
+    },
+    {
+      "apiName": "ProductLock",
+      "displayName": "ProductLock",
+      "kind": "struct",
+      "schemaExport": "ProductLockSchema",
+      "description": "from duanju-charlie.ts"
+    },
+    {
+      "apiName": "TopicFormula",
+      "displayName": "TopicFormula",
+      "kind": "struct",
+      "schemaExport": "TopicFormulaSchema",
+      "description": "from duanju-charlie.ts"
+    },
+    {
+      "apiName": "GenderPath",
+      "displayName": "GenderPath",
+      "kind": "struct",
+      "schemaExport": "GenderPathSchema",
+      "description": "from duanju-charlie.ts"
+    },
+    {
+      "apiName": "Bridge8CoverageItem",
+      "displayName": "Bridge8CoverageItem",
+      "kind": "struct",
+      "schemaExport": "Bridge8CoverageItemSchema",
+      "description": "from duanju-charlie.ts"
+    },
+    {
+      "apiName": "OnePlusOneRow",
+      "displayName": "OnePlusOneRow",
+      "kind": "struct",
+      "schemaExport": "OnePlusOneRowSchema",
+      "description": "from duanju-charlie.ts"
+    },
+    {
+      "apiName": "SuspenseBudget",
+      "displayName": "SuspenseBudget",
+      "kind": "struct",
+      "schemaExport": "SuspenseBudgetSchema",
+      "description": "from duanju-charlie.ts"
+    },
+    {
+      "apiName": "SceneTripleDraft",
+      "displayName": "SceneTripleDraft",
+      "kind": "struct",
+      "schemaExport": "SceneTripleDraftSchema",
+      "description": "from duanju-charlie.ts"
+    },
+    {
+      "apiName": "TriangleDrill",
+      "displayName": "TriangleDrill",
+      "kind": "struct",
+      "schemaExport": "TriangleDrillSchema",
+      "description": "from duanju-charlie.ts"
+    },
+    {
+      "apiName": "OpeningPick",
+      "displayName": "OpeningPick",
+      "kind": "struct",
+      "schemaExport": "OpeningPickSchema",
+      "description": "from duanju-charlie.ts"
+    },
+    {
+      "apiName": "Revise20Item",
+      "displayName": "Revise20Item",
+      "kind": "struct",
+      "schemaExport": "Revise20ItemSchema",
+      "description": "from duanju-charlie.ts"
+    },
+    {
+      "apiName": "LapianLite",
+      "displayName": "LapianLite",
+      "kind": "struct",
+      "schemaExport": "LapianLiteSchema",
+      "description": "from duanju-charlie.ts"
+    },
+    {
+      "apiName": "DuanjuCharlieOps",
+      "displayName": "DuanjuCharlieOps",
+      "kind": "struct",
+      "schemaExport": "DuanjuCharlieOpsSchema",
+      "description": "from duanju-charlie.ts"
+    },
+    {
+      "apiName": "UnitSitcomPlan",
+      "displayName": "UnitSitcomPlan",
+      "kind": "struct",
+      "schemaExport": "UnitSitcomPlanSchema",
+      "description": "from duanju-charlie.ts"
     }
   ],
   "actionTypes": [
@@ -3694,18 +3792,18 @@
     "framework",
     "character_graph"
   ],
-  "scannedSchemaCount": 329,
+  "scannedSchemaCount": 343,
   "counts": {
     "objectTypes": 53,
     "linkTypes": 20,
     "interfaces": 6,
-    "valueTypes": 110,
-    "structs": 184,
+    "valueTypes": 82,
+    "structs": 226,
     "actionTypes": 37,
     "functions": 12,
     "views": 8,
     "backingMaps": 26,
-    "scannedSchemas": 329
+    "scannedSchemas": 343
   },
-  "contentHash": "7e0a92991b66b4b7"
+  "contentHash": "f3599df52765d615"
 }

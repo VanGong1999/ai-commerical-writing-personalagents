@@ -45,6 +45,8 @@ import {promptBudgetLimit,budgetWarning,budgetHandoff,boundBudgetHandoff,previou
 import { extractXmlToolCalls } from "./xmlToolCalls.js";
 import { persistRunStep } from "./runStepLog.js";
 import { childOutcomeEvidence, completedKbArtifacts, countCompletionArtifacts, currentChildOutcomes, isActiveCompletionArtifact, selectCompletionArtifacts, successfulDescendantRunIds,successfulDescendantArtifactVersions,assertDeliveryVersions } from "./completionArtifacts.js";
+import { invalidDelegation, resolveDelegatedReferences } from "./delegatedReferences.js";
+export { resolveDelegatedReferences };
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {revalidationPolicy} from '../../../packages/agent-runtime/src/revalidation.ts';
@@ -78,34 +80,6 @@ const COST_LADDER = `工具成本阶梯（便宜/可靠优先）：1) 对话与�
 
 const SCOUT_COMPLETION = "只读核查委派任务。分别调用 gate_run 执行 FormatSelected 和 ChunkPolicy；两项通过后直接用简短中文回复引文、位置和未知事项。";
 const HISTORICAL_CHILD_REPORTS = "旧指令下的子任务报告仅供追溯，不能作为当前交付。已发生的写入按执行回执核对。";
-const invalidDelegation = () => new Error("invalid_delegated_context");
-
-export function resolveDelegatedReferences(refs, projectId, rows) {
-  if (!Array.isArray(refs) || refs.length > 8) throw invalidDelegation();
-  let total = 0;
-  return refs.map(ref => {
-    if (!ref || ref.kind !== "artifact" || ref.projectId !== projectId || typeof ref.sourceId !== "string" ||
-        !ref.sourceId || !Number.isSafeInteger(ref.version) || ref.version < 1 ||
-        Object.hasOwn(ref, "snapshotId") || Object.hasOwn(ref, "id")) throw invalidDelegation();
-    const row = rows.find(item => item.id === ref.sourceId && item.projectId === projectId && item.version === ref.version);
-    if (!row || (ref.title !== undefined && row.title !== ref.title)) throw invalidDelegation();
-    const text = typeof row.bodyJson?.script_body === "string" ? row.bodyJson.script_body : row.bodyMarkdown;
-    const {start, end, quote} = ref;
-    // UTF-16 positions inside a valid pair point to its trailing surrogate.
-    if (typeof text !== "string" || !text.isWellFormed() || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
-        start < 0 || end <= start || end > text.length || /[\uDC00-\uDFFF]/.test(text.charAt(start)) ||
-        /[\uDC00-\uDFFF]/.test(text.charAt(end)) || typeof quote !== "string" || text.slice(start, end) !== quote)
-      throw invalidDelegation();
-    const chars = [...quote].length;
-    total += chars;
-    if (chars > 4000 || total > 12000) throw invalidDelegation();
-    const contentHash = createHash("sha256").update(text).digest("hex");
-    if (ref.contentHash !== undefined && ref.contentHash !== contentHash) throw invalidDelegation();
-    return {kind:"artifact", projectId, sourceId:row.id, version:row.version, start, end, quote, contentHash,
-      ...(ref.title !== undefined ? {title:row.title} : {})};
-  });
-}
-
 export function scoutReport(content) {
   if (typeof content !== "string" || !content.trim() ||
       /<\/?(?:think(?:ing)?|(?:minimax:)?tool_(?:call|result)|invoke|parameter)\b|<[|｜]*DSML/i.test(content)) return;
