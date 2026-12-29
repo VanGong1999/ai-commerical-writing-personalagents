@@ -1,8 +1,9 @@
 /**
  * progressiveSkills + tool_search 冒烟（不调 LLM）。
- * 运行：cd services/agent-worker && node --test src/progressiveSkills.test.js
+ * 运行：cd services/agent-worker && node --experimental-strip-types --test src/progressiveSkills.test.js
  */
 import { describe, it } from "node:test";
+import { createWritingTools } from "./tools.js";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -21,14 +22,14 @@ describe("progressiveSkills source contract", () => {
     assert.doesNotMatch(src, /content: `\$\{skill\.body\}/);
   });
 
-  it("tools.js exposes discovery tools", () => {
-    const src = readFileSync(join(HERE, "tools.js"), "utf8");
-    assert.match(src, /name: "tool_search"/);
-    assert.match(src, /name: "tool_schema_get"/);
-    assert.match(src, /name: "tool_invoke"/);
-    assert.match(src, /name: "memory_search"/);
-    assert.match(src, /name: "memory_get"/);
-    assert.match(src, /_allToolsCatalog/);
+  it("provides discovery and memory tools while keeping compatibility dispatchers off the initial menu", () => {
+    const ctx = {projectId:"writing-test", runId:"discovery-test", publish() {}};
+    const tools = createWritingTools(ctx);
+    for (const name of ["tool_search", "memory_search", "memory_get", "tool_schema_get", "tool_invoke"]) {
+      assert.ok(ctx._allToolsCatalog.some(tool => tool.name === name), name);
+      assert.equal(typeof tools._allGated.find(tool => tool.name === name)?.execute, "function", name);
+      assert.equal(tools.some(tool => tool.name === name), !["tool_schema_get", "tool_invoke"].includes(name), name);
+    }
   });
 
   it("Agent model turns resolve through current Settings instead of startup env", () => {
