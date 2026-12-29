@@ -144,26 +144,17 @@ def _log(
     return row
 
 
-def _search_distilled(q: str, limit: int = 6) -> list[dict[str, Any]]:
+def _search_distilled(q: str, limit: int = 6) -> dict[str, Any]:
+    from ..knowledge_paths import methodology_root
+    index_path = methodology_root() / "00-meta" / "search-index.json"
+    result = {"type": "kb_search", "query": q, "hits": []}
     try:
-        from kb_core import search_knowledge  # type: ignore
-    except Exception as exc:  # noqa: BLE001
-        return [{"title": "知识索引不可用", "snippet": str(exc), "source": "error"}]
-
-    index_path = (
-        Path(__file__).resolve().parents[4] / "knowledge" / "00-meta" / "search-index.json"
-    )
-    if not index_path.exists():
-        return [{"title": "未找到知识索引", "snippet": str(index_path), "source": "error"}]
-    try:
+        from kb_core import search_knowledge
         hits = search_knowledge(q, {"limit": limit}, index_path=index_path)
-    except Exception as exc:  # noqa: BLE001
-        return [{"title": "检索失败", "snippet": str(exc), "source": "error"}]
-    out: list[dict[str, Any]] = []
-    for h in hits:
-        d = h.to_dict() if hasattr(h, "to_dict") else (h if isinstance(h, dict) else {"title": str(h)})
-        out.append(d)
-    return out[:limit]
+        result["hits"] = [h.to_dict() for h in hits[:limit]]
+    except (ImportError, OSError, ValueError, TypeError, AttributeError):
+        result.update(error="knowledge_unavailable", summary="方法库暂不可用，请检查 KNOWLEDGE_ROOT 和知识索引。")
+    return result
 
 
 def _latest_project(session: Session, format: str | None = None) -> Project | None:
@@ -369,8 +360,11 @@ async def _execute_tool(
             "",
             q,
         ).strip()
-        hits = _search_distilled(clean_q or q)
-        tool_results.append({"type": "kb_search", "query": q, "hits": hits})
+        result = _search_distilled(clean_q or q)
+        tool_results.append(result)
+        if result.get("error"):
+            return result["summary"], actions, tool_results, run_id
+        hits = result["hits"]
         _log(session, actor="assistant", action="kb_search", summary=f"检索知识库：{q[:60]}", detail={"query": q})
         if hits:
             return (
@@ -453,7 +447,7 @@ def _summarize_tools(tool_results: list[dict[str, Any]]) -> str:
     lines: list[str] = []
     for t in tool_results:
         ttype = str(t.get("type") or "")
-        if ttype == "kb_search":
+        if ttype == "kb_search" and not t.get("error"):
             hits = [h for h in (t.get("hits") or []) if isinstance(h, dict)]
             titles = [str(h.get("title") or "") for h in hits if str(h.get("title") or "")]
             lines.append("知识库命中：" + ("、".join(titles[:4]) if titles else "暂无直接命中，换个关键词试试"))
@@ -919,10 +913,13 @@ async def assistant_chat(
             "",
             message,
         ).strip()
-        hits = _search_distilled(clean_query or message)
-        tool_results.append({"type": "kb_search", "hits": hits})
+        result = _search_distilled(clean_query or message)
+        hits = result["hits"]
+        tool_results.append(result)
         _log(session, actor="assistant", action="kb_search", summary=f"检索知识库：{message[:60]}", detail={"query": message})
-        if hits:
+        if result.get("error"):
+            reply_parts.append(result["summary"])
+        elif hits:
             lines = [f"- {h.get('title', '')}：{str(h.get('snippet') or h.get('summary') or '')[:120]}" for h in hits[:5]]
             reply_parts.append("知识库命中：\n" + "\n".join(lines))
         else:

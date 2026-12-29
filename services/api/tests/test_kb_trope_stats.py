@@ -3,29 +3,27 @@
 from __future__ import annotations
 
 import pytest
-from sqlmodel import Session
+from sqlmodel import Session, SQLModel, create_engine
 from starlette.testclient import TestClient
 
-from app.db import engine, init_db
-from app.main import app
+from app.db import get_session
+from app.main import api, app
 from app.models import KnowledgeDoc, StoryFingerprint, TropeClip, new_id
 
 
-@pytest.fixture(scope="module", autouse=True)
-def _setup_db():
-    init_db()
-    yield
+@pytest.fixture()
+def session(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'tropes.db'}")
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        yield session
+    engine.dispose()
 
 
 @pytest.fixture()
-def client():
+def client(session, monkeypatch):
+    monkeypatch.setitem(api.dependency_overrides, get_session, lambda: session)
     return TestClient(app)
-
-
-@pytest.fixture()
-def session():
-    with Session(engine) as s:
-        yield s
 
 
 def test_trope_stats_aggregates_tags(client, session):

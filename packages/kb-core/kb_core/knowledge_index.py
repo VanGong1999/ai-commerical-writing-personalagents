@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from copy import deepcopy
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -55,7 +56,7 @@ def _resolve_index_path(index_path: str | Path | None) -> Path:
 
 
 @lru_cache(maxsize=4)
-def _load_raw(index_path_str: str) -> tuple[dict[str, Any], ...]:
+def _load_raw(index_path_str: str, file_version: tuple[int, int, int]) -> tuple[dict[str, Any], ...]:
     path = Path(index_path_str)
     data = json.loads(path.read_text(encoding="utf-8"))
     if isinstance(data, dict) and "articles" in data:
@@ -64,6 +65,8 @@ def _load_raw(index_path_str: str) -> tuple[dict[str, Any], ...]:
         articles = data
     else:
         raise ValueError("search-index.json must be a list or {articles: [...]}")
+    if not isinstance(articles, list) or any(not isinstance(row, dict) for row in articles):
+        raise ValueError("articles must be a list of objects")
     return tuple(articles)
 
 
@@ -76,7 +79,10 @@ def load_knowledge_index(
     path = _resolve_index_path(index_path)
     if reload:
         _load_raw.cache_clear()
-    return [dict(a) for a in _load_raw(str(path.resolve()))]
+    path = path.resolve()
+    stat = path.stat()
+    version = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    return [deepcopy(a) for a in _load_raw(str(path), version)]
 
 
 # Aliases matching the TS-oriented task names

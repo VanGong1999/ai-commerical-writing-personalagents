@@ -78,3 +78,23 @@ def test_first_request_fits_default_window_and_restores_deferred_bot_tools(space
                                  {"skill_save","read","bot_create"}, [])
     assert expanded[:len(base)] == base
     assert {item["function"]["name"] for item in expanded[len(base):]} == {"skill_save", "read"}
+
+
+def test_knowledge_root_and_unavailable_index_are_distinct_from_hits(space, tmp_path, monkeypatch):
+    import json
+    from app.settings import get_settings
+    from app.routers.assistant import _execute_tool, _summarize_tools
+
+    session, conv, _ = space
+    monkeypatch.setattr(get_settings(), "knowledge_root", str(tmp_path))
+    args = {"query": "复核大纲"}
+    text, detail = asyncio.run(_execute_supervisor_tool("search_knowledge", args, session, conv))
+    assert detail["error"] == "knowledge_unavailable" and detail["hits"] == []
+    assert "命中" not in text and str(tmp_path) not in text
+    text, _, tools, _ = asyncio.run(_execute_tool("search_knowledge", args, session, None))
+    assert "命中" not in _summarize_tools(tools) and "命中" not in text
+    index = tmp_path / "00-meta" / "search-index.json"
+    index.parent.mkdir()
+    index.write_text(json.dumps([{"title": "复核大纲", "path":"guide.md","id":"guide"}]))
+    text, detail = asyncio.run(_execute_supervisor_tool("search_knowledge", args, session, conv))
+    assert detail["hits"][0]["id"] == "guide"

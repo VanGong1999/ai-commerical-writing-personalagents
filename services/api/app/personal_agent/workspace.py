@@ -10,7 +10,10 @@ from .contracts import ToolServices
 async def execute(name,args,session,conv,*,project_id,detail,services: ToolServices):
     if name == "search_knowledge":
         q = str(args.get("query") or "").strip()
-        hits = _search_distilled(q)
+        result = _search_distilled(q)
+        if result.get("error"):
+            return result["summary"], {**detail, "hits": [], "error": result["error"]}
+        hits = result["hits"]
         services._log(session, actor="assistant", action="kb_search", summary=f"检索：{q[:60]}", conversation_id=conv.id, detail={"query": q})
         detail["hits"] = hits
         if hits:

@@ -82,3 +82,21 @@ def test_shared_memory_compare_and_swap_serializes_competing_authors(tmp_path, m
         versions = verify.exec(select(MemoryVersion)).all()
         assert len(versions) == 1 and versions[0].content == 'original'
     engine.dispose()
+
+
+def test_concurrent_default_store_creation_keeps_first_configuration(tmp_path, monkeypatch):
+    from app.models import MemoryStore
+    engine = create_engine(f"sqlite:///{tmp_path / 'race.db'}")
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as reader:
+        lookup = reader.get
+        def competing_get(model, identity, **kwargs):
+            row = lookup(model, identity, **kwargs)
+            if model is MemoryStore and row is None:
+                with Session(engine) as winner:
+                    memory.ensure_store(winner, identity, name="先提交", shared=False)
+            return row
+        monkeypatch.setattr(reader, "get", competing_get)
+        store = memory.ensure_store(reader, "user.archive", name="覆盖", shared=True)
+        assert store.name == "先提交" and not store.shared
+        assert len(reader.exec(select(MemoryStore)).all()) == 1

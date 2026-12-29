@@ -217,13 +217,19 @@ def ensure_store(
         shared=shared,
         status="active",
     )
-    session.add(row)
+    # Concurrent first loads of /memory start several readers at once. A losing
+    # insert must neither replace existing permissions nor roll back caller work.
+    if session.get_bind().dialect.name == "postgresql":
+        from sqlalchemy.dialects.postgresql import insert
+    else:
+        from sqlalchemy.dialects.sqlite import insert
+    session.execute(insert(MemoryStore).values(**row.model_dump()).on_conflict_do_nothing(
+        index_elements=[MemoryStore.id]))
     if commit:
         session.commit()
-        session.refresh(row)
     else:
         session.flush()
-    return row
+    return session.get_one(MemoryStore, store_id, populate_existing=True)
 
 
 def ensure_default_stores(session: Session, *, project_id: str | None = None) -> list[MemoryStore]:
