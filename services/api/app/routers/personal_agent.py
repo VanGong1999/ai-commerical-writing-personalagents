@@ -488,7 +488,9 @@ def _personal_model_context(
         if message["role"] == "user" and not hasattr(message, "summarized"):
             current = index
             break
-    clock = f"运行时钟（UTC）：{utcnow().isoformat()}"
+    from ..scheduling import SCHEDULE_TIMEZONE
+    now = utcnow()
+    clock = f"运行时钟（UTC）：{now.isoformat()} 北京时间：{now.astimezone(SCHEDULE_TIMEZONE).isoformat()}"
     messages.insert(current, {"role": "user", "name": "runtime_clock", "content": clock})
     return messages, [*sections, {"name": "runtime_clock", "text": clock}]
 

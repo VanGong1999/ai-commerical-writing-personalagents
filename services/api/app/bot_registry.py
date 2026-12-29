@@ -366,27 +366,43 @@ def resolve_mentions(text: str, bots: list[Bot] | None = None) -> list[str]:
     return found
 
 
+def visible_skills(session, bot_id):
+    query = select(BotSkill)
+    if bot_id:
+        query = query.where((BotSkill.bot_id.in_(bot_id_aliases(bot_id))) | BotSkill.bot_id.is_(None))
+    return session.exec(query.order_by(BotSkill.slash, BotSkill.name, BotSkill.id)).all()
+
+
+def skill_command(session, bot_id, name, slash, steps):
+    from .ingress_policy import parse_control
+    command = re.sub(r"\s+", "-", (slash or name).strip().lstrip("/")).casefold()
+    if not name.strip() or not steps.strip() or not re.fullmatch(r"[\w-]{1,64}", command):
+        raise ValueError("请填写名称、步骤和 1 到 64 字的命令名，可用中英文、数字、下划线和短横线")
+    if parse_control("/" + command):
+        raise ValueError("命令与飞书控制指令冲突")
+    if any(row.slash.lstrip("/").casefold() == command for row in visible_skills(session, bot_id)):
+        raise ValueError("同名命令已存在，请用 skill_update 更新或换一个命令名")
+    return command
+
+
 def slash_to_skill(session: Session, text: str, *, bot_id: str | None = None) -> BotSkill | None:
-    """若消息以 /slash 开头则匹配技能。"""
     stripped = text.strip()
     if not stripped.startswith("/"):
         return None
-    token = stripped[1:].split()[0].strip().lower()
-    if not token:
+    raw = stripped.lstrip("/").strip().casefold()
+    if not raw:
         return None
-    rows = list(session.exec(select(BotSkill).where(BotSkill.slash == token)))
-    if not rows:
-        # 也允许按 name
-        rows = list(session.exec(select(BotSkill)))
-        rows = [r for r in rows if r.slash.lower() == token or r.name.lower() == token]
-    if bot_id:
-        prefer = [r for r in rows if r.bot_id in bot_id_aliases(bot_id)]
-        if prefer:
-            return prefer[0]
-    shared = [r for r in rows if r.bot_id is None]
-    if shared:
-        return shared[0]
-    return rows[0] if rows and not bot_id else None
+    token = raw.split()[0]
+    rows = visible_skills(session, bot_id)
+    # Prefer the exact saved command, then a full display name (including spaces).
+    for matches in ([row for row in rows if row.slash.lstrip("/").casefold() == token],
+                    [row for row in rows if row.name.casefold() == raw]):
+        local = [row for row in matches if row.bot_id] if bot_id else []
+        candidates = local or matches
+        if candidates:
+            return candidates[0] if len(candidates) == 1 else None
+    return None
+
 
 
 # 与 agents 花名册重复的人设类模板：不再对外展示（文件可保留或已删除）

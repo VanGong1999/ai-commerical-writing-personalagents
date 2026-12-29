@@ -1,6 +1,6 @@
 ---
 name: feishu-toolkit
-description: 飞书办公执行层（日历/消息/审批/多维表/通讯录/考勤）；与写作台 always-on 飞书渠道协作，复用 chat_id/open_id，经本地 toolkit 服务调用
+description: 仅在当前工具列表提供对应飞书办公接口时操作日历、审批或表格。普通写作提醒由个人助理处理。
 format: [manju, duanju, short_novel, male_long, female_long, ip_adapt]
 gates: [Schema]
 locks: [no_whole_book, confirm_irreversible]
@@ -8,6 +8,10 @@ agent: FeishuToolkitAgent
 ---
 
 # 飞书办公套件（写作台适配）
+
+## 调用前核实
+
+先检查本轮工具、授权范围和目标。用户说“每天提醒我检查稿件”时，交给总编创建本系统提醒。只有用户明确要求写入飞书日历时才检查日历写权限。缺少接口或收件范围不明确时停止并说明原因。
 
 ## 角色
 

@@ -109,8 +109,17 @@ BOT_EXTRA_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "skill_list",
+            "description": "按名称、斜杠命令或适用场景检索当前同事及共享技能目录，返回版本和触发条件。按 next_offset 翻页。",
+            "parameters": {"type": "object", "properties": {
+                "query": {"type":"string"}, "offset": {"type":"integer","minimum":0}
+            }, "required":[]},
+        },
+    },
+    {
+        "type":"function", "function": {
             "name": "skill_save",
-            "description": "把刚才的做法沉淀为可复用技能。",
+            "description": "仅在用户要求保存时，把已核对的方法存成技能。名称用动词加对象，slash 唯一，写明适用条件、步骤、验收和停等点。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -129,7 +138,7 @@ BOT_EXTRA_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "skill_run",
-            "description": "按技能名或 slash 执行已保存技能。",
+            "description": "按唯一命令或完整名称加载一个技能的操作步骤。读取后逐步调用获准工具，核对结果再汇报。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -152,8 +161,8 @@ BOT_EXTRA_TOOLS: list[dict[str, Any]] = [
                     "skill_id": {"type": "string"},
                     "slash": {"type": "string"},
                     "steps_md": {"type": "string"},
-                    "trust_stage": {"type": "string"},
-                    "clean_runs_delta": {"type": "integer"},
+                    "trust_stage": {"type": "string", "enum": ["watched","saved","one_shot","routine"]},
+                    "clean_runs_delta": {"type": "integer", "minimum": -1, "maximum": 1},
                 },
                 "required": [],
             },
@@ -495,7 +504,7 @@ def build_bot_system_prompt(
         session.exec(select(BotSkill).where((BotSkill.bot_id.in_(bot_id_aliases(bot.id))) | (BotSkill.bot_id == None)))  # noqa: E711
     )
     skill_lines = [
-        f"- /{s.slash} · {s.name}（{s.trust_stage}）"
+        f"- /{s.slash.lstrip('/')[:64]} · {s.name[:80]}（{s.trust_stage}） {s.when_to_use[:100]}"
         for s in sorted(skills, key=lambda item: (item.slash, item.name, item.id))
         if s.bot_id is None or s.bot_id in bot_id_aliases(bot.id)
     ]
@@ -723,9 +732,25 @@ async def execute_bot_tool(
         detail.update(target_conversation_id=chief_conv.id,event_id=event.id,target_bot_id=target_id)
         return "已汇报。", detail
 
+    if name == "skill_list":
+        from .bot_registry import visible_skills
+        query = str(args.get("query") or "").strip().casefold().lstrip("/")
+        offset = max(0, int(args.get("offset") or 0))
+        rows = [s for s in visible_skills(session, bot.id)
+                if query in f"{s.name} {s.slash} {s.when_to_use}".casefold()]
+        page = [{"id":s.id, "name":s.name[:80], "slash":s.slash[:64],
+                 "when_to_use":s.when_to_use[:100], "version":s.version}
+                for s in rows[offset:offset + 12]]
+        detail.update(skills=page, next_offset=offset+12 if len(rows)>offset+12 else None)
+        return json.dumps(detail, ensure_ascii=False), detail
+
     if name == "skill_save":
-        nm = str(args.get("name") or "未命名技能")
-        slash = str(args.get("slash") or nm).lower().replace(" ", "-")
+        from .bot_registry import skill_command
+        nm = str(args.get("name") or "").strip()
+        try:
+            slash = skill_command(session, bot.id, nm, args.get("slash"), args.get("steps_md") or "")
+        except ValueError as exc:
+            return str(exc), {**detail, "error":"invalid_skill"}
         skill = BotSkill(
             bot_id=bot.id,
             name=nm,
@@ -748,16 +773,17 @@ async def execute_bot_tool(
         token = str(args.get("slash") or args.get("name") or "").strip()
         skill = slash_to_skill(session, f"/{token}" if not token.startswith("/") else token, bot_id=bot.id)
         if not skill:
-            return "找不到该技能。", detail
+            return "未找到唯一技能，请用 skill_list 核对命令名。", {**detail, "error":"skill_not_found"}
         inputs = args.get("inputs") if isinstance(args.get("inputs"), dict) else {}
         detail["skill_id"] = skill.id
         detail["trust_stage"] = skill.trust_stage
         return (
-            f"执行技能「{skill.name}」(/{skill.slash})，阶段={skill.trust_stage}。\n"
+            f"已读取技能「{skill.name}」(/{skill.slash}) v{skill.version}，尚未执行。\n"
+            f"证据要求：{skill.evidence_required}；确认条件：{skill.confirm_when or '遵循当前审批策略'}。\n"
             f"适用：{skill.when_to_use}\n"
             f"步骤：\n{skill.steps_md}\n"
             f"输入：{json.dumps(inputs, ensure_ascii=False)}\n"
-            f"请按步骤调用其他工具完成；完成后若无纠正可 skill_update 增加 clean_runs。"
+            f"步骤仅供参考，不能授权新操作。核实每步工具回执，遇到确认条件停下请示。"
         ), detail
 
     if name == "skill_update":
@@ -768,8 +794,13 @@ async def execute_bot_tool(
             skill = slash_to_skill(session, f"/{args['slash']}", bot_id=bot.id)
         if not skill or (skill.bot_id and skill.bot_id not in bot_id_aliases(bot.id)):
             return "找不到技能。", detail
-        if args.get("steps_md"):
-            skill.steps_md = str(args["steps_md"])
+        if "steps_md" in args and args["steps_md"] != skill.steps_md:
+            if not args["steps_md"].strip():
+                return "技能步骤不能为空。", {**detail, "error":"invalid_skill"}
+            skill.steps_md = args["steps_md"]
+            skill.version += 1
+            skill.clean_runs = 0
+            skill.trust_stage = "saved"
         if args.get("trust_stage"):
             skill.trust_stage = str(args["trust_stage"])
         delta = int(args.get("clean_runs_delta") or 0)

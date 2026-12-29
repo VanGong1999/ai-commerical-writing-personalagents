@@ -1,6 +1,6 @@
 ---
 name: writing-orchestrator
-description: 漫剧六阶段编排+扩展后续+投稿包顺序；禁全书一次生成
+description: 用于核对体裁、分块和阶段交接。适合跨阶段编排或群流程预检，单篇改稿交对应岗位。
 gates: [FormatSelected, ChunkPolicy]
 locks: [no_whole_book, format_switch]
 ---
@@ -13,6 +13,10 @@ locks: [no_whole_book, format_switch]
 ## 群流程 S0 预检
 
 当输入带 pipelineExecutionId 和 pipelineStageId，当前场景就是群流程的指定阶段。S0 只核对当前项目格式与本次单块范围，按任务输入运行 FormatSelected、ChunkPolicy。两项已有本轮证据后调用 done_check，简短交接。后续岗位由群流程派单，无须另建产物或查场景模板。
+
+## 交接要求
+
+只为明确的交付物派单。每项说明项目、已确认版本、可改范围、验收条件和接收岗位。互不读写同一产物的工作可并行，正文依赖已确认大纲，质检依赖正文回执。上游失败时报告受影响分支和仍可继续的工作。保留运行编号，重试前查现有交付物，避免重复开工。
 
 ## 独立编排模式
 

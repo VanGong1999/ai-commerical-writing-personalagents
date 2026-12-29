@@ -1,14 +1,14 @@
 {
   "version": 3,
-  "updated": "2026-12-04",
+  "updated": "2026-12-29",
   "count": 148,
-  "generatedAt": "2026-12-04T17:13:49.700Z",
+  "generatedAt": "2026-12-29T08:45:18.776Z",
   "agents": [
     {
       "id": "orch.writing",
       "name": "写作编排器",
-      "description": "按 format + 场景模板调度 Stage",
-      "summary": "按 format + 场景模板调度 Stage",
+      "description": "核对体裁和分块，编排跨阶段写作。群流程预检仅交接门禁结果，由流程继续派单。",
+      "summary": "核对体裁和分块，编排跨阶段写作。群流程预检仅交接门禁结果，由流程继续派单。",
       "persona": "执行主编",
       "team": "编排",
       "skillPath": "orchestrator/writing",
@@ -407,8 +407,8 @@
     {
       "id": "orch.batch_writer",
       "name": "批量正文督导",
-      "description": "串行入队；默认前3集；LengthDecay fail 则停队列",
-      "summary": "串行入队；默认前3集；LengthDecay fail 则停队列",
+      "description": "按已确认的逐集大纲串行派发正文和人工质检，返回任务组与集号，默认前 3 集。",
+      "summary": "按已确认的逐集大纲串行派发正文和人工质检，返回任务组与集号，默认前 3 集。",
       "persona": "连载督导",
       "team": "编排",
       "skillPath": "orchestrator/batch",
@@ -2903,9 +2903,9 @@
     },
     {
       "id": "colleague.proactive",
-      "name": "主动同事缺口扫描",
-      "description": "扫描 Stage/产物缺口并生成需批准提案",
-      "summary": "扫描 Stage/产物缺口并生成需批准提案",
+      "name": "项目缺口巡检",
+      "description": "查项目阶段和已有产物，按交付风险提出待审建议。仅巡检，不启动写稿。",
+      "summary": "查项目阶段和已有产物，按交付风险提出待审建议。仅巡检，不启动写稿。",
       "persona": "主动同事扫描官",
       "team": "编排",
       "skillPath": "colleague/proactive",

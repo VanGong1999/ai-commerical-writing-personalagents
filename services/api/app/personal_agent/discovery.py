@@ -5,6 +5,40 @@ from ..models import utcnow
 from .catalog import _TOOL_INDEX
 from .contracts import ToolServices
 
+_INTENTS = {
+    "list_schedules": ("查看提醒","有哪些提醒","我的闹钟","提醒列表","查看定时"),
+    "manage_schedule": ("暂停","取消","恢复","改期","删除","修改"),
+    "schedule_task": ("每天","每周","定期","定时提醒","周期提醒"),
+    "follow_up": ("一次提醒","稍后提醒","分钟后","小时后"),
+    "rollback_artifact": ("退回","上个版本","恢复旧版","撤销修改","回滚"),
+    "list_artifact_versions": ("版本记录","历史版本","改稿历史"),
+    "search_agents": ("找同事","找人","找作者","找岗位"),
+    "create_fleet": ("并行协作","组队","多人协作","编组"),
+    "start_async_task": ("多书","多章","前置任务","跨阶段"),
+}
+
+
+def _rank(query, name, description):
+    from ..memory_service import _cjk_bigrams
+    from ..tool_catalog_meta import TOOL_META
+    if not query:
+        return 1
+    if query == name:
+        return 10000
+    label = TOOL_META.get(name, {}).get("label", "")
+    hay = f"{name} {label} {description}".casefold()
+    words = query[:160].split()
+    score = sum(20 if word in name else 8 for word in words if word in hay)
+    score += sum(1 for term in set(_cjk_bigrams(words)) if term in hay)
+    if any(term in query for term in _INTENTS.get(name, ())):
+        if name == "manage_schedule":
+            if any(noun in query for noun in ("定时", "提醒", "闹钟", "跟进")):
+                score += 200
+        else:
+            score += 100
+    return score
+
+
 async def execute(name,args,session,conv,*,project_id,detail,services: ToolServices):
     if name in {"search_tools", "tool_search"}:
         query = str(args.get("query") or "").strip().lower()
@@ -18,10 +52,10 @@ async def execute(name,args,session,conv,*,project_id,detail,services: ToolServi
             if tname in {"search_tools", "invoke_tool", "tool_invoke"}:
                 continue
             desc = str((tdef.get("function") or {}).get("description") or "")
-            hay = f"{tname} {desc}".lower()
-            if not query or any(w in hay for w in query.split()):
-                hits.append({"name": tname, "description": desc[:120]})
-        hits = hits[:limit]
+            score = _rank(query, tname, desc)
+            if score:
+                hits.append((score, {"name": tname, "description": desc[:120]}))
+        hits = [item for _, item in sorted(hits, key=lambda row: -row[0])[:limit]]
         load = [h["name"] for h in hits[:5] if h["name"] != "tool_search"]
         detail["tools"] = hits
         detail["load"] = load

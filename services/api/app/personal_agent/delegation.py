@@ -100,12 +100,14 @@ async def execute(name,args,session,conv,*,project_id,detail,services: ToolServi
         scored = []
         for a in catalog:
             hay = f"{a.get('id','')} {a.get('name','')} {a.get('summary','')} {' '.join(a.get('formats') or [])}".lower()
+            hay += " " + " ".join(FORMAT_LABEL.get(code, "") for code in a.get("formats") or [])
             if query:
                 words = [w for w in query.split() if w]
                 terms = set(words + _cjk_bigrams(words))
                 team = str(a.get("team") or "").lower()
                 score = sum(4 * (term in hay) + (term in team) for term in terms)
-                score += 1000 * (query == a.get("id"))
+                score += 1000 * (query == str(a.get("id")).lower())
+                score += 100 * (query == str(a.get("name")).lower())
                 if score <= 0:
                     continue
             else:
@@ -119,7 +121,7 @@ async def execute(name,args,session,conv,*,project_id,detail,services: ToolServi
         ]
         if not picked:
             return f"没有匹配「{query}」的 Agent。下一步：换关键词，或直接 run_agent 用自然语言指令。", detail
-        lines = [f"{a.get('id')}（{a.get('name') or ''}）：{str(a.get('summary') or '')[:40]}" for a in picked]
+        lines = [f"{a.get('id')}（{a.get('name') or ''}） 适用 {','.join(a.get('formats') or ['*'])}：{str(a.get('summary') or '')[:40]}" for a in picked]
         return f"Agent 命中 {len(picked)}/{len(catalog)}：" + "；".join(lines), detail
 
     if name == "get_stage_graph":

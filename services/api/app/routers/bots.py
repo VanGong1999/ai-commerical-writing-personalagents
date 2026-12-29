@@ -316,7 +316,11 @@ def api_create_skill(
     bot = get_bot(session, bot_id)
     if not owns_bot(bot, DEMO_USER):
         raise HTTPException(404, "bot not found")
-    slash = (body.slash or body.name).lower().replace(" ", "-")
+    from ..bot_registry import skill_command
+    try:
+        slash = skill_command(session, bot.id, body.name, body.slash, body.steps_md)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
     skill = BotSkill(
         bot_id=bot.id,
         name=body.name,
