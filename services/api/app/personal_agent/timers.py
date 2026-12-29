@@ -8,7 +8,7 @@ from sqlmodel import select
 
 from ..models import ScheduledTask, new_id, utcnow
 from ..project_lifecycle import guard_project_write
-from ..scheduling import SCHEDULE_TIMEZONE, initial_run_at, validate_schedule_job_type
+from ..scheduling import SCHEDULE_TIMEZONE, initial_run_at, matches_schedule_time, validate_schedule_job_type
 
 FOLLOW_UP = "assistant.follow_up"
 
@@ -78,8 +78,10 @@ def _manage(session, conv, args, now):
         raise ValueError("当前会话没有此任务，请重新查询")
     action = args.get("action")
     condition = (ScheduledTask.id == task.id, ScheduledTask.owner_scope == task.owner_scope,
-                 ScheduledTask.enabled == task.enabled, ScheduledTask.last_run_at == task.last_run_at,
-                 ScheduledTask.next_run_at == task.next_run_at, ScheduledTask.cron_or_interval == task.cron_or_interval,
+                 ScheduledTask.enabled == task.enabled,
+                 matches_schedule_time(session, ScheduledTask.last_run_at, task.last_run_at),
+                 matches_schedule_time(session, ScheduledTask.next_run_at, task.next_run_at),
+                 ScheduledTask.cron_or_interval == task.cron_or_interval,
                  ScheduledTask.payload_template == task.payload_template)
     changes = {}
     if action == "pause":

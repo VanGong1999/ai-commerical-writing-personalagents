@@ -172,3 +172,19 @@ def minimum_interval_seconds(spec: str) -> int | None:
     if len(times) < 2:
         return None
     return min(b - a for a, b in zip(times, times[1:])) * 60
+
+
+def matches_schedule_time(session, column, observed):
+    """Compare the exact stored occurrence, including SQLite datetime() values.
+
+    SQLite's datetime() omits the fractional suffix. SQLAlchemy reads both
+    spellings as the same datetime but binds only the six-digit version.
+    Never round the column: a newer subsecond write must still lose the CAS.
+    """
+    exact = column == observed
+    if observed is None or observed.microsecond or session.get_bind().dialect.name != "sqlite":
+        return exact
+    from sqlalchemy import String, type_coerce
+
+    seconds = observed.replace(tzinfo=None).isoformat(sep=" ", timespec="seconds")
+    return exact | (type_coerce(column, String) == seconds)

@@ -151,3 +151,32 @@ def test_routine_claim_is_not_committed_before_durable_inbox_event(monkeypatch):
     with Session(isolated) as session:
         assert session.get(ScheduledTask,'crash-routine').next_run_at.replace(tzinfo=None) == due.replace(tzinfo=None)
     isolated.dispose()
+
+
+def test_second_precision_occurrence_is_claimed_once_without_rounding_newer_writes():
+    mod = _load_scheduler()
+    init_db()
+    now = utcnow()
+    tid = "test.claim.sqlite-seconds"
+    with Session(engine) as s:
+        s.add(ScheduledTask(id=tid, name="整秒", cron_or_interval="1h", enabled=True))
+        s.flush()
+        s.connection().exec_driver_sql(
+            "UPDATE scheduledtask SET next_run_at=datetime('now','-1 minute'), "
+            "last_run_at=datetime('now','-61 minutes') WHERE id=?", (tid,))
+        s.commit()
+    with Session(engine) as first, Session(engine) as second:
+        a = first.get(ScheduledTask, tid)
+        b = second.get(ScheduledTask, tid)
+        assert mod._claim_schedule(first, a, now)
+        first.commit()
+        assert mod._claim_schedule(second, b, now) is None
+        second.rollback()
+    with Session(engine) as s:
+        task = s.get(ScheduledTask, tid)
+        task.next_run_at = now.replace(microsecond=0)
+        s.commit()
+        s.refresh(task)
+        s.connection().exec_driver_sql(
+            "UPDATE scheduledtask SET next_run_at=substr(next_run_at,1,19)||'.000001' WHERE id=?", (tid,))
+        assert mod._claim_schedule(s, task, now) is None

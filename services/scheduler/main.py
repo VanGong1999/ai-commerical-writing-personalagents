@@ -30,6 +30,7 @@ from app.scheduling import (
     next_cron as _next_cron,
     parse_interval as _parse_interval,
     parse_once as _parse_once,
+    matches_schedule_time,
     scheduled_job_type,
     validate_schedule,
 )
@@ -92,8 +93,8 @@ def _claim_schedule(session: Session, task: ScheduledTask, now: datetime) -> str
             ScheduledTask.id == task.id,
             ScheduledTask.enabled == True,  # noqa: E712
             ScheduledTask.cron_or_interval == task.cron_or_interval,
-            ScheduledTask.next_run_at == task.next_run_at,
-            ScheduledTask.last_run_at == task.last_run_at,
+            matches_schedule_time(session, ScheduledTask.next_run_at, task.next_run_at),
+            matches_schedule_time(session, ScheduledTask.last_run_at, task.last_run_at),
         )
         .values(last_run_at=now, next_run_at=nxt, enabled=nxt is not None)
         .execution_options(synchronize_session=False)
